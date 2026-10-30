@@ -166,10 +166,14 @@ def find_body_fields(robot):
     return None, None
 
 
+EMISSIVE_SHARE = 0.15  # small glow so the state colour reads from afar; more washes it out
+
+
 def set_body(base_f, emis_f, rgb) -> None:
-    for f in (base_f, emis_f):
-        if f is not None:
-            f.setSFColor(list(rgb))
+    if base_f is not None:
+        base_f.setSFColor(list(rgb))
+    if emis_f is not None:
+        emis_f.setSFColor([c * EMISSIVE_SHARE for c in rgb])
 
 
 def render_display(display, state: RobotState, footer: str = "") -> None:
@@ -205,6 +209,30 @@ def describe(state: RobotState) -> str:
     return f"state={state.kind} body={tuple(round(c, 2) for c in state.body_rgb)} text={text!r}"
 
 
+def world_diag(robot) -> str:
+    """One-line scene summary (snapshot/debug mode only)."""
+    parts = []
+    try:
+        ch = robot.getRoot().getField("children")
+        for i in range(ch.getCount()):
+            n = ch.getMFNode(i)
+            t = n.getTypeName()
+            if t == "WorldInfo":
+                parts.append(
+                    f"coordinateSystem={n.getField('coordinateSystem').getSFString()} "
+                    f"gravity={n.getField('gravity').getSFVec3f()}"
+                )
+            elif t == "Viewpoint":
+                parts.append(
+                    f"Viewpoint pos={n.getField('position').getSFVec3f()} "
+                    f"orient={n.getField('orientation').getSFRotation()}"
+                )
+        parts.append(f"robot_pos={robot.getSelf().getPosition()}")
+    except Exception as exc:  # noqa: BLE001
+        parts.append(f"diag failed: {exc}")
+    return " | ".join(parts)
+
+
 # ---------------------------------------------------------------------- main --
 def main() -> None:
     robot = Supervisor()
@@ -229,7 +257,12 @@ def main() -> None:
         return f"listening :{PORT}" if listener.listening else "starting..."
 
     try:
+        steps = 0
         while robot.step(timestep) != -1:
+            steps += 1
+            if SNAPSHOT_DIR and steps in (3, 300):
+                with open(Path(SNAPSHOT_DIR) / "world_diag.log", "a") as fh:
+                    fh.write(f"step {steps}: {world_diag(robot)}\n")
             now = robot.getTime()
             for ev in listener.poll():
                 state = reduce(state, ev, now)

@@ -2,18 +2,13 @@
 
 WorldInfo {
   title "VIGIL indoor baseline"
+  coordinateSystem "NUE"
   basicTimeStep 32
 }
 Viewpoint {
-  orientation 0.12 0.92 0.35 0.45
-  position 0.15 0.55 1.15
-  follow "VIGIL robot"
-}
-# Manual check: same pose as robot camera (see webots/SCENE_GEOMETRY.md)
-Viewpoint {
-  orientation -0.08 0.98 0.18 0.35
-  position 0 0.44 0.76
-  description "poster_alignment_check"
+  orientation -0.5774 0.5774 0.5774 2.0944
+  position -0.12 0.10 2.3
+  description "robot_and_display"
 }
 Background {
   skyColor [
@@ -68,8 +63,8 @@ Robot {
       children [
         Camera {
           name "camera"
-          width 640
-          height 480
+          width 64
+          height 48
           fieldOfView 0.95
         }
       ]
@@ -77,6 +72,24 @@ Robot {
     Display {
       width 320
       height 240
+      children [
+        Shape {
+          appearance Appearance {
+            texture ImageTexture {
+            }
+          }
+          geometry IndexedFaceSet {
+            coord Coordinate {
+              point [ -0.12 0.07 0, 0.12 0.07 0, 0.12 0.25 0, -0.12 0.25 0 ]
+            }
+            texCoord TextureCoordinate {
+              point [ 0 0, 1 0, 1 1, 0 1 ]
+            }
+            coordIndex [ 0 1 2 3 -1 ]
+            texCoordIndex [ 0 1 2 3 -1 ]
+          }
+        }
+      ]
     }
     Shape {
       appearance PBRAppearance {
@@ -91,10 +104,6 @@ Robot {
   ]
   boundingObject Box {
     size 0.18 0.12 0.08
-  }
-  physics Physics {
-    density -1
-    mass 0.5
   }
 }
 Solid {

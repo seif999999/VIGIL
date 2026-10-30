@@ -114,7 +114,8 @@ Reset between cases with **R**; change `--label` by restarting the runner.
 | Windows Firewall prompt | The controller listens on `127.0.0.1` only, so normally none. If asked, allow on **Private** networks only; never "Public". |
 | Controller does not start / `python` not found | Webots uses **Tools > Preferences > Python command** (currently `python`, which resolves to `C:\Program Files\Python313\python.exe`). If it resolves to the Microsoft Store stub, set the full path there. The controller needs only the standard library plus Webots' own `controller` module. |
 | Display overlay not visible | Menu **Overlays > VIGIL robot > display**. |
-| Old behaviour (camera streaming to :5010) | The world now uses `vigil_robot_listener`. The old `vigil_camera` controller still exists; to use the HMAC path, set the robot's `controller` back to `"vigil_camera"` and `supervisor FALSE`. |
+| Old behaviour (camera streaming to :5010) | The world now uses `vigil_robot_listener`. The old `vigil_camera` controller still exists, but the world no longer fits it as-is: the robot camera is now 64x48 (was 640x480) and `supervisor` is TRUE. To use the HMAC path again, set `controller "vigil_camera"`, `supervisor FALSE` and the camera back to `width 640` / `height 480`. |
+| Robot not visible / view looks sideways | The world must declare `coordinateSystem "NUE"` (Y-up). Without it Webots R2025a loads this file as ENU (Z-up) and the robot falls out of the scene. The single Viewpoint `robot_and_display` uses the rotation `-0.5774 0.5774 0.5774 2.0944` to look along -Z with +Y up. |
 | Robot shows a final state from a previous attempt | By design; it clears on the next `attempt_start` (press **R**). |
 
 Optional env vars (set before launching Webots): `VIGIL_WEBOTS_LISTEN_HOST`,
@@ -130,7 +131,30 @@ Seen in Webots R2025a on this machine with the real `vigil_indoor.wbt` and
   `DENIED`, `TRY AGAIN`, and the orange `Look LEFT, / then RIGHT` with the current step highlighted;
 - body `baseColor` values read back from the scene for idle/checking/challenge/retry/accept/deny.
 
-**Not** verified: the body colour as a rendered image (the captured 3D view did
-not frame the robot), a live webcam run with the real runner, client reconnect
-in the running simulation (covered only by unit tests of the parser), and the
-`PORT 5020 BUSY` footer (code path exists, never triggered).
+Also seen (screenshots of the real Webots window in `webots/screenshots/`):
+the robot body and the on-robot screen both visible in the 3D view and changing
+colour for checking (blue), ACCEPT (green), DENY (red) and CHALLENGE (orange).
+Rendered tones are lighter than the pure RGB values (lighting), red reads
+salmon-pink, and the on-robot screen texture is washed out compared with the
+Display overlay (top-left), which shows the exact colours.
+
+The `PORT 5020 BUSY` footer was seen once by accident (a second Webots instance
+held the port).
+
+**Not** verified: a live webcam run with the real runner, and client reconnect
+in the running simulation (covered only by unit tests of the parser).
+
+## 6. World fixes (found while verifying)
+
+- `WorldInfo coordinateSystem "NUE"` added: Webots R2025a otherwise loads this
+  Y-up scene as ENU, with gravity along -Z.
+- The robot had `physics` but the floor has no collision shape, so it fell
+  through the floor (y = -453 m after 300 steps). `physics` removed: the robot
+  stays put.
+- Two `Viewpoint` nodes (Webots warns) replaced by one framing robot + screen.
+  The old `poster_alignment_check` viewpoint (see `SCENE_GEOMETRY.md`) is gone.
+- Unused robot camera shrunk to 64x48 so its (always shown) overlay no longer
+  covers the 3D view.
+- A screen quad was added as child of the `Display` node so the robot's display
+  is visible on the robot itself.
+- Harmless console warning: poster texture is not a power of two (rescaled).
