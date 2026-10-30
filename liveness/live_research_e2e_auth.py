@@ -113,7 +113,11 @@ from research_facenet_diag import (
     save_diag_capture,
     suspect_collapsed_embed,
 )
+from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
+from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
+from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
+from webots_decision_sender import WebotsDecisionSender
 from research_facenet_evidence import (
     evaluate_research_facenet_evidence,
     evaluate_research_facenet_evidence_scrfd,
@@ -183,6 +187,8 @@ class AttemptState:
     # Per-eval diagnostic rows for current window (no embeddings / images).
     facenet_eval_diags: list[dict[str, Any]] = field(default_factory=list)
     identity_agg_policy: str = IDENTITY_AGG_MIN
+    # Optional observer (CSV log + Webots events); never affects decisions.
+    telemetry: Any = field(default=None, repr=False)
     # Last FaceNet eval in this window (detect abrupt L2/norm jumps / dup frames).
     _prev_facenet_l2: float | None = None
     _prev_facenet_norm: float | None = None
@@ -443,6 +449,9 @@ def _draw_hud(
 
 
 def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> None:
+    tele = attempt.telemetry
+    if tele is not None:
+        tele.abandon(attempt, "reset")  # no-op if the attempt already finished
     attempt.phase = E2EPhase.COLLECTING_PAD
     attempt.last_decision = E2EDecision.PENDING
     attempt.last_reason = "reset"
@@ -476,6 +485,8 @@ def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> Non
         f"attempt reset attempt_id={attempt.attempt_id} "
         f"-> COLLECTING_PAD window=#{attempt.window_index}"
     )
+    if tele is not None:
+        tele.start(attempt)
 
 
 def _note_facenet_continuity(
@@ -706,6 +717,8 @@ def _apply_pad_route(
         attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
         attempt.window_index = attempt.windows_completed + 1
+    if attempt.telemetry is not None:
+        attempt.telemetry.on_route(attempt, route)
 
 
 def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
@@ -833,7 +846,25 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
 
     pad_buf = FrozenPadWindowBuffer()
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    log_dir = getattr(args, "attempt_log_dir", None)  # None -> no CSV (tests)
+    sender = WebotsDecisionSender(
+        getattr(args, "webots_host", None),
+        int(getattr(args, "webots_port", WEBOTS_DEFAULT_PORT)),
+    )
+    tele = AttemptTelemetry(
+        mode=str(getattr(args, "mode", "challenge")),
+        c1_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
+        label=str(getattr(args, "label", "") or ""),
+        sender=sender,
+        logger=AttemptLogger(log_dir) if log_dir is not None else None,
+    )
+    attempt.telemetry = tele
     attempt.log("session start")
+    if sender.enabled:
+        attempt.log(
+            f"webots sender -> {sender.host}:{sender.port} (non-blocking, drop on failure)"
+        )
+    tele.start(attempt)
     capture_once = False
     post_c1_recenter: PostC1RecenterTracker | None = None
 
@@ -867,6 +898,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 E2EPhase.DENY,
                 E2EPhase.CHALLENGE2_BLOCKED,
             ):
+                tele.ensure_finished(attempt)  # logs/sends once per attempt
                 ok, frame = cap.read()
                 display = (
                     frame.copy()
@@ -922,6 +954,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     speak=not args.no_tts,
                     interrupt_check=lambda: interrupt.is_set,
                     n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
+                    on_prompt=lambda i, n, d, seq: tele.on_challenge_prompt(
+                        attempt, i, n, d, seq
+                    ),
                 )
                 gesture_ok = bool(c1.succeeded_gesture)
                 fail = c1.fail_reason.value if c1.fail_reason else "NONE"
@@ -932,6 +967,12 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     f"c1_diag={c1_out}/{c1_reason} fail={fail}"
                 )
                 attempt.log(attempt.challenge1_note)
+                tele.on_challenge_result(
+                    attempt,
+                    passed=gesture_ok,
+                    fail_reason=fail,
+                    sequence=getattr(c1, "instructions", ()),
+                )
                 # Gesture-only gate; ignore C1 single-frame ACCEPT for final decision.
                 # Ctrl+C during C1 sets fail_reason=CANCELLED via interrupt_check.
                 if c1.fail_reason == Challenge1FailReason.CANCELLED:
@@ -1538,6 +1579,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             if preview_window_closed(WINDOW):
                 break
     finally:
+        tele.ensure_finished(attempt)
+        tele.abandon(attempt, "session_end")  # INCOMPLETE row if mid-attempt
+        sender.close()
         try:
             cap.release()
         except Exception:  # noqa: BLE001
@@ -1572,6 +1616,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-tts",
         action="store_true",
         help="Disable Challenge 1 spoken instructions",
+    )
+    p.add_argument(
+        "--mode",
+        choices=["challenge", "passive"],
+        default="challenge",
+        help=(
+            "challenge = current behavior (default). passive = no Challenge 1 "
+            "(NOT IMPLEMENTED YET - rejected at startup)"
+        ),
+    )
+    add_attempt_log_cli_args(p)  # --label, --attempt-log-dir
+    p.add_argument(
+        "--webots-host",
+        default=None,
+        help="Send decision events to a Webots controller at this host (default: OFF)",
+    )
+    p.add_argument(
+        "--webots-port",
+        type=int,
+        default=WEBOTS_DEFAULT_PORT,
+        help="Webots decision listener port (default %(default)s)",
     )
     p.add_argument(
         "--c1-steps",
@@ -1686,7 +1751,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.mode == "passive":
+        parser.error("--mode passive is not implemented yet (planned Step 3)")
     interrupt = InterruptFlag()
     interrupt.install()
     code = 0
