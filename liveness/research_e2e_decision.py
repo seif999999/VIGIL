@@ -7,11 +7,13 @@ NON-NEGOTIABLE thesis rule:
 PAD (FasNet): frozen 5s median REAL-class mass @ 0.95 / SPOOF @ 0.85 / min_valid=5
   → REAL | SPOOF | UNCERTAIN | INVALID | ERROR
 
-Identity (FaceNet): existing binary MATCH_THRESHOLD 9.0 only
+Identity (FaceNet): existing binary MATCH_THRESHOLD 9.0 only (UNVALIDATED)
   → MATCH (distance < 9.0) | UNKNOWN (distance >= 9.0) | UNAVAILABLE
-  There is NO calibrated identity UNCERTAIN zone yet (no GENUINE/IMPOSTOR
-  distance calibration evidence on disk). Do not invent gray-zone thresholds.
-  Do not label UNKNOWN as UNCERTAIN.
+  Per-frame gallery match remains min L2 to enrolled embeddings.
+  Window aggregation default = min-over-time; optional research
+  ``median`` policy compares median(L2) to 9.0 instead.
+  There is NO calibrated identity UNCERTAIN zone yet. Do not invent
+  gray-zone thresholds. Do not label UNKNOWN as UNCERTAIN.
 
 Supported joint policy:
   REAL + MATCH           → ACCEPT (direct; no Challenge 1)
@@ -49,11 +51,43 @@ class E2EPhase(str, enum.Enum):
     COLLECTING_PAD = "COLLECTING_PAD"
     AWAITING_CHALLENGE1 = "AWAITING_CHALLENGE1"
     CHALLENGE1_RUNNING = "CHALLENGE1_RUNNING"
+    # After LOOK_LEFT/RIGHT: wait for frontal pose before fresh PAD/FaceNet.
+    RECENTERING_POST_C1 = "RECENTERING_POST_C1"
+    # Initial auth: identity UNAVAILABLE solely due to unsupported pose (e.g.
+    # extreme_yaw_for_embed) — FACE CAMERA then fresh PAD window (not ACCEPT).
+    RECENTERING_UNSUPPORTED_POSE = "RECENTERING_UNSUPPORTED_POSE"
     COLLECTING_POST_C1_PAD = "COLLECTING_POST_C1_PAD"
     CHALLENGE2_BLOCKED = "CHALLENGE2_BLOCKED"
     ACCEPT = "ACCEPT"
     DENY = "DENY"
     RETRY = "RETRY"
+
+
+# Max FACE-CAMERA pose reacquires per attempt before fail-closed DENY.
+DEFAULT_MAX_POSE_RECENTERS = 2
+
+
+def is_unsupported_pose_identity_gap(
+    *,
+    n_facenet_ok: int,
+    unsupported_pose_count: int,
+    other_invalid_count: int = 0,
+) -> bool:
+    """True when the window had no usable FaceNet and pose was the blocker.
+
+    Covers ``extreme_yaw_for_embed`` and ``interocular_too_small`` (collapsed
+    SCRFD eye pair on near-profile). PAD may still be REAL — this is not an
+    identity comparison failure. Does not loosen FaceNet/PAD thresholds.
+    """
+    if int(n_facenet_ok) > 0:
+        return False
+    pose_n = int(unsupported_pose_count)
+    if pose_n <= 0:
+        return False
+    other = int(other_invalid_count)
+    total_inv = pose_n + other
+    # Require pose-majority (≥70%) so mixed OpenCV/crop failures still DENY.
+    return pose_n >= max(3, int(0.7 * total_inv))
 
 
 class E2EDecision(str, enum.Enum):
@@ -93,25 +127,43 @@ KNOWN_LIMITATION = (
 
 FACENET_UNCERTAIN_GAP = (
     "FaceNet exposes only MATCH_THRESHOLD=9.0 (UNVALIDATED_FRIEND_THRESHOLD). "
-    "No GENUINE/IMPOSTOR distance calibration JSONL was found under "
-    "data/identity_calibration/, so a defensible MATCH/UNCERTAIN/UNKNOWN "
-    "split cannot be established. UNKNOWN (distance >= 9.0) is a confident "
+    "GENUINE/IMPOSTOR distance logs may exist under data/identity_calibration/, "
+    "but a defensible MATCH/UNCERTAIN/UNKNOWN gray zone is still not activated "
+    "(more impostors needed). UNKNOWN (distance >= 9.0) is a confident "
     "rejection under the binary rule — not identity UNCERTAIN. Joint cases "
     "that require identity UNCERTAIN remain unimplemented."
 )
 
+# Default = historical min-over-time. ``median`` is opt-in research only.
+IDENTITY_AGG_MIN = "min"
+IDENTITY_AGG_MEDIAN = "median"
+IDENTITY_AGG_POLICIES = (IDENTITY_AGG_MIN, IDENTITY_AGG_MEDIAN)
+
 
 @dataclass(frozen=True)
 class IdentityWindowSummary:
-    """Identity over a PAD window — separate from PAD state."""
+    """Identity over a PAD window — separate from PAD state.
+
+    Per-frame scores remain nearest-gallery L2. Window MATCH uses
+    ``agg_policy``: ``min`` (default) or experimental ``median``.
+    Diagnostics always expose min/median/max and n_below.
+    """
 
     n_facenet_ok: int
     best_distance: float | None
+    median_distance: float | None
+    max_distance: float | None
+    n_below_threshold: int
     recognized: bool
     best_identity: str | None
     state: IdentityState
     threshold: float = MATCH_THRESHOLD
     threshold_status: str = MATCH_THRESHOLD_STATUS
+    # True when min would MATCH but median would not — intermittent collision.
+    min_median_disagreement: bool = False
+    # Distance that drove MATCH/UNKNOWN under the active aggregation policy.
+    decision_distance: float | None = None
+    agg_policy: str = IDENTITY_AGG_MIN
 
     @property
     def unknown(self) -> bool:
@@ -130,31 +182,109 @@ class E2ERoute:
     joint_summary: str
 
 
+def normalize_identity_agg_policy(policy: str | None) -> str:
+    p = (policy or IDENTITY_AGG_MIN).strip().lower()
+    if p not in IDENTITY_AGG_POLICIES:
+        raise ValueError(
+            f"Unknown FaceNet window aggregation policy {policy!r}; "
+            f"expected one of {IDENTITY_AGG_POLICIES}"
+        )
+    return p
+
+
 def summarize_identity(
     distances: list[tuple[float, str | None]],
     *,
     threshold: float = MATCH_THRESHOLD,
+    agg_policy: str = IDENTITY_AGG_MIN,
 ) -> IdentityWindowSummary:
-    """Min L2 over successful FaceNet evals; MATCH iff min < threshold."""
+    """Aggregate FaceNet L2s for a PAD window.
+
+    Default ``agg_policy='min'``: MATCH iff min(L2) < threshold (legacy).
+    Experimental ``agg_policy='median'``: MATCH iff median(L2) < threshold.
+    Threshold stays MATCH_THRESHOLD (9.0, UNVALIDATED). Per-frame gallery
+    nearest-neighbor matching is unchanged; only the window reduce changes.
+    """
+    import statistics
+
+    policy = normalize_identity_agg_policy(agg_policy)
+
     if not distances:
         return IdentityWindowSummary(
             n_facenet_ok=0,
             best_distance=None,
+            median_distance=None,
+            max_distance=None,
+            n_below_threshold=0,
             recognized=False,
             best_identity=None,
             state=IdentityState.UNAVAILABLE,
             threshold=threshold,
+            decision_distance=None,
+            agg_policy=policy,
         )
-    best_d, best_id = min(distances, key=lambda t: t[0])
-    matched = bool(best_d < threshold)
+    vals = [float(d) for d, _ in distances]
+    best_d, best_id_min = min(distances, key=lambda t: t[0])
+    best_d_f = float(best_d)
+    med = float(statistics.median(vals))
+    mx = float(max(vals))
+    n_below = sum(1 for v in vals if v < threshold)
+    # Identity label for median policy: sample closest to the median L2.
+    med_id = min(distances, key=lambda t: abs(float(t[0]) - med))[1]
+
+    if policy == IDENTITY_AGG_MEDIAN:
+        decision_d = med
+        decision_id = med_id
+    else:
+        decision_d = best_d_f
+        decision_id = best_id_min
+
+    matched = bool(decision_d < threshold)
+    min_would_match = bool(best_d_f < threshold)
+    disagree = bool(min_would_match and med >= threshold)
     return IdentityWindowSummary(
         n_facenet_ok=len(distances),
-        best_distance=float(best_d),
+        best_distance=best_d_f,
+        median_distance=med,
+        max_distance=mx,
+        n_below_threshold=n_below,
         recognized=matched,
-        best_identity=best_id,
+        best_identity=decision_id,
         state=IdentityState.MATCH if matched else IdentityState.UNKNOWN,
         threshold=threshold,
+        min_median_disagreement=disagree,
+        decision_distance=decision_d,
+        agg_policy=policy,
     )
+
+
+def compare_agg_decisions(
+    distances: list[tuple[float, str | None]],
+    *,
+    threshold: float = MATCH_THRESHOLD,
+) -> dict[str, Any]:
+    """Side-by-side min vs median window decisions (research diagnostics)."""
+    min_s = summarize_identity(distances, threshold=threshold, agg_policy=IDENTITY_AGG_MIN)
+    med_s = summarize_identity(
+        distances, threshold=threshold, agg_policy=IDENTITY_AGG_MEDIAN
+    )
+    return {
+        "threshold": threshold,
+        "threshold_status": MATCH_THRESHOLD_STATUS,
+        "n": len(distances),
+        "min": {
+            "state": min_s.state.value,
+            "decision_distance": min_s.decision_distance,
+            "recognized": min_s.recognized,
+        },
+        "median": {
+            "state": med_s.state.value,
+            "decision_distance": med_s.decision_distance,
+            "recognized": med_s.recognized,
+        },
+        "min_median_disagreement": min_s.min_median_disagreement,
+        "decisions_differ": min_s.state != med_s.state,
+    }
 
 
 def joint_label(pad_state: str, identity: IdentityWindowSummary) -> str:
@@ -168,6 +298,9 @@ def route_after_pad_window(
     post_challenge1: bool = False,
     max_invalid_retries: int = 3,
     invalid_retry_count: int = 0,
+    unsupported_pose: bool = False,
+    pose_recenter_count: int = 0,
+    max_pose_recenters: int = DEFAULT_MAX_POSE_RECENTERS,
 ) -> E2ERoute:
     """Map frozen PAD + binary identity to the next integrated action."""
     st = (pad_state or "").upper()
@@ -215,6 +348,26 @@ def route_after_pad_window(
         )
 
     if id_st == IdentityState.UNAVAILABLE:
+        # Pose-unsupported gap: offer bounded FACE CAMERA then fresh window.
+        # Never ACCEPT here — evidence must be recollected after recenter.
+        if (
+            unsupported_pose
+            and st in ("REAL", "UNCERTAIN")
+            and int(pose_recenter_count) < int(max_pose_recenters)
+        ):
+            return _route(
+                E2EDecision.PENDING,
+                E2EPhase.RECENTERING_UNSUPPORTED_POSE,
+                "identity_unavailable_unsupported_pose_recenter",
+                "recenter_face_camera_then_fresh_pad",
+            )
+        if unsupported_pose and int(pose_recenter_count) >= int(max_pose_recenters):
+            return _route(
+                E2EDecision.DENY,
+                E2EPhase.DENY,
+                "identity_unavailable_pose_recenter_exhausted",
+                "fail_closed_pose_recenter_exhausted",
+            )
         return _route(
             E2EDecision.DENY,
             E2EPhase.DENY,
@@ -276,7 +429,12 @@ def route_after_challenge1(
     succeeded_gesture: bool,
     fail_reason: str | None,
 ) -> E2ERoute:
-    """Gesture alone never ACCEPT — only gate entry to post-C1 PAD collection."""
+    """Gesture alone never ACCEPT — first recenter, then fresh PAD collection.
+
+    Immediate COLLECTING_POST_C1_PAD after LOOK_LEFT/RIGHT leaves the subject
+    yawed; SCRFD profile crops then fail DeepFace OpenCV extract (conf<=0).
+    Research sequencing: RECENTERING_POST_C1 → COLLECTING_POST_C1_PAD.
+    """
     if not succeeded_gesture:
         return E2ERoute(
             decision=E2EDecision.DENY,
@@ -290,17 +448,18 @@ def route_after_challenge1(
         )
     return E2ERoute(
         decision=E2EDecision.PENDING,
-        phase=E2EPhase.COLLECTING_POST_C1_PAD,
-        reason="challenge1_gesture_ok_collect_fresh_pad",
+        phase=E2EPhase.RECENTERING_POST_C1,
+        reason="challenge1_gesture_ok_recenter_then_pad",
         pad_state="N/A",
         identity_state="N/A",
         identity_recognized=True,
-        next_action="collect_post_c1_pad_window",
+        next_action="recenter_post_c1_then_collect_pad",
         joint_summary="C1=GESTURE_OK",
     )
 
 
-def frozen_pad_banner() -> dict[str, Any]:
+def frozen_pad_banner(*, identity_agg_policy: str = IDENTITY_AGG_MIN) -> dict[str, Any]:
+    policy = normalize_identity_agg_policy(identity_agg_policy)
     return {
         "window_s": FROZEN_PAD_WINDOW_S,
         "method": "median_real",
@@ -309,6 +468,11 @@ def frozen_pad_banner() -> dict[str, Any]:
         "min_valid": FROZEN_PAD_MIN_VALID,
         "match_threshold": MATCH_THRESHOLD,
         "match_threshold_status": MATCH_THRESHOLD_STATUS,
+        "identity_window_agg": policy,
+        "identity_window_agg_note": (
+            "min = legacy min-L2 over PAD window; "
+            "median = experimental median-L2 (opt-in research)"
+        ),
         "stages": dict(STAGE_STATUS),
         "known_limitation": KNOWN_LIMITATION,
         "facenet_uncertain_gap": FACENET_UNCERTAIN_GAP,

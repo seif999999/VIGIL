@@ -1,7 +1,8 @@
 """Challenge 1 runner for LOCAL research E2E only.
 
 Differs from production ``challenge1_runner``:
-  - Exactly one randomized instruction (LOOK_LEFT/RIGHT/UP/DOWN)
+  - Exactly one randomized instruction from LOOK_LEFT / LOOK_RIGHT
+    (LOOK_UP / LOOK_DOWN remain implemented but are not selected here)
   - Blocking TTS finishes before the movement response window starts
   - Longer configurable timeouts (research-mode)
   - Clearer LISTEN / MOVE HUD
@@ -11,6 +12,7 @@ Does not change default live_friend_auth Challenge 1 behavior.
 
 from __future__ import annotations
 
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -27,7 +29,6 @@ from challenge1_session import (
     Challenge1Phase,
     Challenge1Result,
     Challenge1Session,
-    sample_instruction_sequence,
 )
 from challenge1_tts import speak_instruction
 from fasnet_decision_policy import evaluate_fasnet_policy
@@ -38,6 +39,13 @@ RESEARCH_C1_STEP_TIMEOUT_MS = 18000.0
 RESEARCH_C1_BASELINE_MS = 700.0
 RESEARCH_C1_HOLD_MS = 400.0
 RESEARCH_C1_POST_SPEECH_PAUSE_S = 0.35
+
+# Active research selection pool only. LOOK_UP / LOOK_DOWN stay in
+# HeadDirection + pose validation for future experiments / production.
+RESEARCH_C1_DIRECTIONS: tuple[HeadDirection, ...] = (
+    HeadDirection.LOOK_LEFT,
+    HeadDirection.LOOK_RIGHT,
+)
 
 
 @dataclass(frozen=True)
@@ -66,8 +74,14 @@ def sample_single_instruction(
     *,
     rng=None,
 ) -> tuple[HeadDirection, ...]:
-    """Exactly one direction — multi-step sequences disabled for research E2E."""
-    return sample_instruction_sequence(n_steps=RESEARCH_C1_N_STEPS, rng=rng)
+    """Exactly one LEFT/RIGHT instruction — multi-step and UP/DOWN disabled here.
+
+    Does not call production ``sample_instruction_sequence`` (which still
+    draws from all four directions for live_friend_auth).
+    """
+    assert RESEARCH_C1_N_STEPS == 1
+    r = rng or secrets.SystemRandom()
+    return (r.choice(RESEARCH_C1_DIRECTIONS),)
 
 
 def draw_research_challenge1_hud(

@@ -36,6 +36,7 @@ from facenet_identity import (
     FaceNetIdentity,
     identity_embedding_count,
     load_enrollments,
+    match_identity,
 )
 from fasnet_decision_policy import active_research_policy
 from fasnet_liveness import FasNetClass, FasNetLiveness
@@ -49,13 +50,20 @@ from live_runtime import (
     run_with_interrupt_guard,
 )
 from research_e2e_decision import (
+    DEFAULT_MAX_POSE_RECENTERS,
     FACENET_UNCERTAIN_GAP,
+    IDENTITY_AGG_MEDIAN,
+    IDENTITY_AGG_MIN,
     KNOWN_LIMITATION,
     STAGE_STATUS,
     E2EDecision,
     E2EPhase,
+    IdentityState,
     IdentityWindowSummary,
+    compare_agg_decisions,
     frozen_pad_banner,
+    is_unsupported_pose_identity_gap,
+    normalize_identity_agg_policy,
     route_after_challenge1,
     route_after_pad_window,
     summarize_identity,
@@ -69,10 +77,20 @@ _WHITE = (240, 240, 240)
 _PANEL = (24, 24, 24)
 _BAR_BG = (60, 60, 60)
 _BAR_FG = (0, 200, 255)
+from challenge1_pose import pose_from_landmarks
+from challenge1_tts import speak_instruction
 from research_e2e_challenge1 import (
     RESEARCH_C1_STEP_TIMEOUT_MS,
     ResearchChallenge1Timing,
     run_research_challenge1_interactive,
+)
+from research_post_c1_recenter import (
+    DEFAULT_POST_C1_RECENTER_HOLD_S,
+    DEFAULT_POST_C1_RECENTER_MAX_ABS_YAW,
+    DEFAULT_POST_C1_RECENTER_TIMEOUT_S,
+    PostC1RecenterConfig,
+    PostC1RecenterTracker,
+    RecenterStatus,
 )
 from research_e2e_pad import (
     FROZEN_PAD_MIN_VALID,
@@ -83,6 +101,24 @@ from research_e2e_pad import (
     eval_from_observation,
     utc_now_iso,
 )
+from research_facenet_diag import (
+    FaceNetEvalDiag,
+    crop_content_sha256_12,
+    diag_to_log_line,
+    gallery_low_norm_indices,
+    nearest_gallery_hit,
+    opencv_extract_diag,
+    save_diag_capture,
+    suspect_collapsed_embed,
+)
+from research_console import e2e_print
+from research_facenet_evidence import (
+    evaluate_research_facenet_evidence,
+    evaluate_research_facenet_evidence_scrfd,
+    match_to_low_norm_gallery_is_invalid,
+)
+from research_facenet_scrfd_align import reason_is_unsupported_pose
+from research_identity_continuity import ContinuityConfig, assess_facenet_continuity
 
 WINDOW = "VIGIL Research E2E Auth"
 
@@ -90,6 +126,22 @@ WINDOW = "VIGIL Research E2E Auth"
 def create_scrfd_detector() -> Any:
     """Same SCRFD entry as live_friend_auth: ``FaceDetector()``."""
     return load_face_detector_module().FaceDetector()
+
+
+# Reject FaceNet queries whose embedding L2-norm is below this floor.
+# Gallery min norm in current enrollments is ~4.1; a near-zero query would
+# otherwise MATCH under threshold 9.0 (distance ≈ ||gallery||). Research E2E
+# only — does not change facenet_identity.py / production matcher.
+# NOTE: collapsed DeepFace fallback embeds are ~3.7–4.5 and are NOT blocked
+# by this floor (see research_facenet_diag / VIGIL_IMPOSTOR_MEDIAN window #4).
+RESEARCH_MIN_QUERY_EMBED_NORM = 2.0
+
+# Research continuity before ACCEPT (not a FaceNet L2 threshold change).
+RESEARCH_CONTINUITY = ContinuityConfig(
+    min_valid_facenet=5,
+    min_trailing_match=3,
+    max_tail_age_frames=8,
+)
 
 
 @dataclass
@@ -104,24 +156,41 @@ class AttemptState:
     pad_n_frames_last: int = 0
     window_index: int = 1
     windows_completed: int = 0
+    attempt_id: str = field(default_factory=lambda: utc_now_iso())
     identity: IdentityWindowSummary | None = None
     invalid_retries: int = 0
+    unsupported_pose_count: int = 0
+    other_invalid_count: int = 0
+    pose_recenter_count: int = 0
     post_challenge1: bool = False
     expected_identity: str | None = None
     challenge1_note: str = ""
+    recenter_note: str = ""
     challenge2_status: str = STAGE_STATUS["challenge2_voice"]
     final_at_utc: str | None = None
     session_t0: float = field(default_factory=time.perf_counter)
     live_fasnet_real: float | None = None
     live_fasnet_spoof: float | None = None
     live_fasnet_class: str | None = None
+    frame_seq: int = 0
+    last_facenet_frame_seq: int | None = None
+    last_facenet_embed_norm: float | None = None
+    last_evidence_freshness: str = "missing"
     event_log: list[str] = field(default_factory=list)
     distances_in_window: list[tuple[float, str | None]] = field(default_factory=list)
+    # Per-eval diagnostic rows for current window (no embeddings / images).
+    facenet_eval_diags: list[dict[str, Any]] = field(default_factory=list)
+    identity_agg_policy: str = IDENTITY_AGG_MIN
+    # Last FaceNet eval in this window (detect abrupt L2/norm jumps / dup frames).
+    _prev_facenet_l2: float | None = None
+    _prev_facenet_norm: float | None = None
+    _prev_facenet_frame_seq: int | None = None
 
     def log(self, msg: str) -> None:
         line = f"{utc_now_iso()}  {msg}"
         self.event_log.append(line)
-        print(f"[E2E] {line}")
+        # Windows cp1252 / Tee-Object must not UnicodeEncodeError mid-session.
+        e2e_print(f"[E2E] {line}")
 
 
 def _crop_face(frame_bgr: np.ndarray, face: Any) -> np.ndarray | None:
@@ -224,6 +293,11 @@ def _draw_hud(
         E2EPhase.CHALLENGE1_RUNNING,
     ):
         title, color = "CHALLENGE 1", _AMBER
+    elif attempt.phase in (
+        E2EPhase.RECENTERING_POST_C1,
+        E2EPhase.RECENTERING_UNSUPPORTED_POSE,
+    ):
+        title, color = "FACE CAMERA", _AMBER
     else:
         title, color = "EVALUATING", _AMBER
 
@@ -239,6 +313,17 @@ def _draw_hud(
     y = line(f"Decision: {attempt.last_decision.value}", y, color, 0.5, 1)
     y = line(f"Reason: {attempt.last_reason}", y, _AMBER, 0.42, 1)
     y = line(f"Joint: {attempt.joint_summary}", y, _WHITE, 0.45, 1)
+    if attempt.phase in (
+        E2EPhase.RECENTERING_POST_C1,
+        E2EPhase.RECENTERING_UNSUPPORTED_POSE,
+    ):
+        y = line("Return to center — face the camera", y, _AMBER, 0.55, 2)
+        y = line(
+            attempt.recenter_note or "waiting for frontal pose…",
+            y,
+            _WHITE,
+            0.45,
+        )
 
     y = section("--- PAD (frozen 5s median) ---", y)
     y = line(
@@ -290,19 +375,41 @@ def _draw_hud(
         if live_recognized
         else ("UNKNOWN" if live_recognized is False else "—")
     )
-    y = line(f"Live L2: {live_l2}  →  {live_tag}", y, _WHITE, 0.5, 1)
+    y = line(f"Live L2: {live_l2}  ->  {live_tag}", y, _WHITE, 0.5, 1)
     y = line(
-        f"Threshold: {MATCH_THRESHOLD:.1f} ({MATCH_THRESHOLD_STATUS})",
+        f"Thr: {MATCH_THRESHOLD:.1f} ({MATCH_THRESHOLD_STATUS})  "
+        f"agg={attempt.identity_agg_policy}",
         y,
         _WHITE,
         0.42,
     )
     win_l2_s = f"{win_l2:.2f}" if win_l2 is not None else "—"
+    med_s = (
+        f"{idn.median_distance:.2f}"
+        if idn is not None and idn.median_distance is not None
+        else "—"
+    )
     y = line(
-        f"Window ID: {id_state}  best_L2={win_l2_s}  cand={id_name}",
+        f"Window ID: {id_state}  min_L2={win_l2_s}  med_L2={med_s}  cand={id_name}",
         y,
         _GREEN if id_state == "MATCH" else (_RED if id_state == "UNKNOWN" else _AMBER),
         0.48,
+    )
+    if idn is not None:
+        y = line(
+            f"ID frames: ok={idn.n_facenet_ok} below_thr={idn.n_below_threshold} "
+            f"disagree_min_med={idn.min_median_disagreement}",
+            y,
+            _AMBER if idn.min_median_disagreement else _WHITE,
+            0.40,
+        )
+    y = line(
+        f"Evidence: {attempt.last_evidence_freshness}  "
+        f"fn_frame=#{attempt.last_facenet_frame_seq}  "
+        f"emb_norm={attempt.last_facenet_embed_norm if attempt.last_facenet_embed_norm is not None else '—'}",
+        y,
+        _WHITE,
+        0.40,
     )
     y = line("Identity UNCERTAIN zone: NOT AVAILABLE", y, _AMBER, 0.40)
 
@@ -343,15 +450,69 @@ def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> Non
     attempt.pad_n_valid = 0
     attempt.pad_n_frames_last = 0
     attempt.window_index = attempt.windows_completed + 1
+    attempt.attempt_id = utc_now_iso()
     attempt.identity = None
     attempt.invalid_retries = 0
     attempt.post_challenge1 = False
     attempt.expected_identity = None
     attempt.challenge1_note = ""
+    attempt.recenter_note = ""
+    attempt.unsupported_pose_count = 0
+    attempt.other_invalid_count = 0
+    attempt.pose_recenter_count = 0
     attempt.final_at_utc = None
+    attempt.last_facenet_frame_seq = None
+    attempt.last_facenet_embed_norm = None
+    attempt.last_evidence_freshness = "missing"
     attempt.distances_in_window.clear()
+    attempt.facenet_eval_diags.clear()
+    attempt._prev_facenet_l2 = None
+    attempt._prev_facenet_norm = None
+    attempt._prev_facenet_frame_seq = None
     pad_buf.reset()
-    attempt.log(f"attempt reset -> COLLECTING_PAD window=#{attempt.window_index}")
+    attempt.log(
+        f"attempt reset attempt_id={attempt.attempt_id} "
+        f"-> COLLECTING_PAD window=#{attempt.window_index}"
+    )
+
+
+def _note_facenet_continuity(
+    attempt: AttemptState,
+    *,
+    frame_seq: int,
+    l2: float,
+    emb_norm: float,
+) -> None:
+    """Research diagnostics for abrupt L2/norm shifts and duplicate evals.
+
+    ``fresh=fresh`` only means this embed was computed from the current crop —
+    it does not prove the camera content is temporally independent of a prior
+    buffer / virtual-camera cache.
+    """
+    prev_l2 = attempt._prev_facenet_l2
+    prev_norm = attempt._prev_facenet_norm
+    prev_seq = attempt._prev_facenet_frame_seq
+    if prev_l2 is not None and prev_norm is not None and prev_seq is not None:
+        if abs(l2 - prev_l2) < 1e-6 and abs(emb_norm - prev_norm) < 1e-6:
+            attempt.log(
+                f"FACENET_DUP_EVAL frame=#{frame_seq} prev=#{prev_seq} "
+                f"identical_L2={l2:.4f} identical_norm={emb_norm:.3f} "
+                f"(possible OpenCV/Camo buffer reuse; fresh!=independent content)"
+            )
+        else:
+            dl2 = l2 - prev_l2
+            dnorm = emb_norm - prev_norm
+            if abs(dl2) >= 2.0 or abs(dnorm) >= 2.0:
+                attempt.log(
+                    f"FACENET_JUMP frame=#{frame_seq} prev=#{prev_seq} "
+                    f"dL2={dl2:+.3f} dNorm={dnorm:+.3f} "
+                    f"L2={prev_l2:.4f}->{l2:.4f} "
+                    f"norm={prev_norm:.3f}->{emb_norm:.3f} "
+                    f"(fresh flag does not prove camera content continuity)"
+                )
+    attempt._prev_facenet_l2 = float(l2)
+    attempt._prev_facenet_norm = float(emb_norm)
+    attempt._prev_facenet_frame_seq = int(frame_seq)
 
 
 def _apply_pad_route(
@@ -362,31 +523,144 @@ def _apply_pad_route(
     n_valid: int,
     n_frames: int,
 ) -> None:
-    identity = summarize_identity(attempt.distances_in_window)
+    policy = normalize_identity_agg_policy(attempt.identity_agg_policy)
+    identity = summarize_identity(
+        attempt.distances_in_window, agg_policy=policy
+    )
+    # Continuity gate: block ACCEPT driven by one early MATCH then invalids.
+    cont = assess_facenet_continuity(
+        attempt.facenet_eval_diags,
+        window_end_frame_seq=attempt.frame_seq,
+        config=RESEARCH_CONTINUITY,
+    )
+    if identity.state == IdentityState.MATCH and not cont.ok:
+        attempt.log(
+            f"CONTINUITY_GATE reject status={cont.status} reason={cont.reason} "
+            f"n_valid={cont.n_valid} trailing_match={cont.n_trailing_match} "
+            f"tail_age={cont.tail_age_frames} "
+            "(identity forced UNAVAILABLE; thresholds unchanged)"
+        )
+        identity = IdentityWindowSummary(
+            n_facenet_ok=identity.n_facenet_ok,
+            best_distance=identity.best_distance,
+            median_distance=identity.median_distance,
+            max_distance=identity.max_distance,
+            n_below_threshold=identity.n_below_threshold,
+            recognized=False,
+            best_identity=identity.best_identity,
+            state=IdentityState.UNAVAILABLE,
+            threshold=identity.threshold,
+            threshold_status=identity.threshold_status,
+            min_median_disagreement=identity.min_median_disagreement,
+            decision_distance=identity.decision_distance,
+            agg_policy=identity.agg_policy,
+        )
     attempt.identity = identity
     attempt.pad_state = decision_state
     attempt.pad_median = median_real
     attempt.pad_n_valid = n_valid
     attempt.pad_n_frames_last = n_frames
     attempt.windows_completed += 1
+    unsupported_pose = is_unsupported_pose_identity_gap(
+        n_facenet_ok=identity.n_facenet_ok,
+        unsupported_pose_count=attempt.unsupported_pose_count,
+        other_invalid_count=attempt.other_invalid_count,
+    )
     route = route_after_pad_window(
         pad_state=decision_state,
         identity=identity,
         post_challenge1=attempt.post_challenge1,
         invalid_retry_count=attempt.invalid_retries,
+        unsupported_pose=unsupported_pose,
+        pose_recenter_count=attempt.pose_recenter_count,
+        max_pose_recenters=DEFAULT_MAX_POSE_RECENTERS,
     )
     attempt.last_decision = route.decision
     attempt.last_reason = route.reason
     attempt.phase = route.phase
     attempt.joint_summary = route.joint_summary
+    cmp = compare_agg_decisions(attempt.distances_in_window)
     attempt.log(
-        f"window#{attempt.window_index} PAD={decision_state} median={median_real} "
+        f"window#{attempt.window_index} attempt_id={attempt.attempt_id} "
+        f"PAD={decision_state} median_real={median_real} "
         f"n_valid={n_valid}/{n_frames} id={identity.state.value} "
-        f"L2={identity.best_distance} -> {route.decision.value} ({route.reason})"
+        f"agg={policy} decision_L2={identity.decision_distance} "
+        f"min_L2={identity.best_distance} med_L2={identity.median_distance} "
+        f"max_L2={identity.max_distance} below_thr={identity.n_below_threshold}/"
+        f"{identity.n_facenet_ok} disagree={identity.min_median_disagreement} "
+        f"cand={identity.best_identity} freshness={attempt.last_evidence_freshness} "
+        f"last_fn_frame=#{attempt.last_facenet_frame_seq} "
+        f"pose_gap={unsupported_pose} "
+        f"pose_inv={attempt.unsupported_pose_count}/"
+        f"other_inv={attempt.other_invalid_count} "
+        f"pose_recenter={attempt.pose_recenter_count}/{DEFAULT_MAX_POSE_RECENTERS} "
+        f"-> {route.decision.value} ({route.reason})"
     )
-    if route.decision == E2EDecision.RETRY:
+    attempt.log(
+        f"AGG_COMPARE window=#{attempt.window_index} "
+        f"min->{cmp['min']['state']}@{cmp['min']['decision_distance']} "
+        f"median->{cmp['median']['state']}@{cmp['median']['decision_distance']} "
+        f"differ={cmp['decisions_differ']}"
+    )
+    if identity.min_median_disagreement:
+        if policy == IDENTITY_AGG_MIN:
+            attempt.log(
+                "WARN identity_min_median_disagreement: window MATCH driven by "
+                "min L2 while median L2 is above threshold - intermittent "
+                "collision or non-independent frames suspected "
+                "(active agg=min; pass --facenet-window-agg median to experiment)"
+            )
+        else:
+            attempt.log(
+                "INFO identity_min_median_disagreement: min would MATCH but "
+                "active agg=median -> UNKNOWN/DENY path under thr 9.0"
+            )
+    if route.decision == E2EDecision.ACCEPT:
+        age_frames = (
+            None
+            if attempt.last_facenet_frame_seq is None
+            else attempt.frame_seq - attempt.last_facenet_frame_seq
+        )
+        attempt.log(
+            f"ACCEPT_DIAG attempt_id={attempt.attempt_id} "
+            f"matched_id={identity.best_identity} agg={policy} "
+            f"decision_L2={identity.decision_distance} "
+            f"min_L2={identity.best_distance} "
+            f"med_L2={identity.median_distance} n_below={identity.n_below_threshold}/"
+            f"{identity.n_facenet_ok} evidence={attempt.last_evidence_freshness} "
+            f"facenet_frame_age={age_frames} "
+            f"per_eval_L2={[round(d['l2'], 3) for d in attempt.facenet_eval_diags[-12:]]}"
+        )
+    if route.phase == E2EPhase.RECENTERING_UNSUPPORTED_POSE:
+        # Fresh evidence only after FACE CAMERA — never inherit prior MATCH/L2.
+        attempt.pose_recenter_count += 1
+        attempt.distances_in_window.clear()
+        attempt.facenet_eval_diags.clear()
+        attempt.unsupported_pose_count = 0
+        attempt.other_invalid_count = 0
+        attempt.identity = None
+        attempt.last_facenet_frame_seq = None
+        attempt.last_facenet_embed_norm = None
+        attempt.last_evidence_freshness = "missing"
+        attempt._prev_facenet_l2 = None
+        attempt._prev_facenet_norm = None
+        attempt._prev_facenet_frame_seq = None
+        pad_buf.reset()
+        attempt.last_decision = E2EDecision.PENDING
+        attempt.log(
+            f"UNSUPPORTED_POSE recenter #{attempt.pose_recenter_count}/"
+            f"{DEFAULT_MAX_POSE_RECENTERS} — FACE CAMERA; prior identity "
+            "evidence cleared (no auto-ACCEPT; continuity still required)"
+        )
+    elif route.decision == E2EDecision.RETRY:
         attempt.invalid_retries += 1
         attempt.distances_in_window.clear()
+        attempt.facenet_eval_diags.clear()
+        attempt.unsupported_pose_count = 0
+        attempt.other_invalid_count = 0
+        attempt._prev_facenet_l2 = None
+        attempt._prev_facenet_norm = None
+        attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
         attempt.window_index = attempt.windows_completed + 1
         attempt.phase = (
@@ -403,33 +677,105 @@ def _apply_pad_route(
     ):
         attempt.final_at_utc = utc_now_iso()
         attempt.distances_in_window.clear()
+        attempt.facenet_eval_diags.clear()
+        attempt._prev_facenet_l2 = None
+        attempt._prev_facenet_norm = None
+        attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
     elif route.decision == E2EDecision.CHALLENGE1_REQUIRED:
         attempt.expected_identity = identity.best_identity
         attempt.distances_in_window.clear()
+        attempt.facenet_eval_diags.clear()
+        attempt._prev_facenet_l2 = None
+        attempt._prev_facenet_norm = None
+        attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
         attempt.window_index = attempt.windows_completed + 1
 
 
 def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
-    banner = frozen_pad_banner()
-    print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
-    print(f"[INFO] stages={banner['stages']}")
-    print(f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median REAL>={FROZEN_PAD_REAL_MIN} "
-          f"SPOOF>={FROZEN_PAD_SPOOF_MIN} min_valid={FROZEN_PAD_MIN_VALID}")
-    print(f"[INFO] FaceNet threshold={MATCH_THRESHOLD} ({MATCH_THRESHOLD_STATUS})")
-    print(f"[WARN] {KNOWN_LIMITATION}")
-    print(f"[WARN] {FACENET_UNCERTAIN_GAP}")
-    print("[WARN] Challenge 2 voice: NOT_IMPLEMENTED - never auto-passed")
-    print("[INFO] Challenge 1 only when PAD=UNCERTAIN + FaceNet=MATCH (not REAL+MATCH)")
+    identity_agg = normalize_identity_agg_policy(
+        getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
+    )
+    banner = frozen_pad_banner(identity_agg_policy=identity_agg)
+    e2e_print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
+    e2e_print(f"[INFO] stages={banner['stages']}")
+    e2e_print(
+        f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median REAL>={FROZEN_PAD_REAL_MIN} "
+        f"SPOOF>={FROZEN_PAD_SPOOF_MIN} min_valid={FROZEN_PAD_MIN_VALID}"
+    )
+    e2e_print(f"[INFO] FaceNet threshold={MATCH_THRESHOLD} ({MATCH_THRESHOLD_STATUS})")
+    e2e_print(
+        f"[INFO] FaceNet window aggregation={identity_agg} "
+        f"({banner['identity_window_agg_note']})"
+    )
+    if identity_agg == IDENTITY_AGG_MEDIAN:
+        e2e_print(
+            "[INFO] EXPERIMENTAL: MATCH iff median(L2) < 9.0 "
+            "(per-frame gallery NN unchanged; threshold still UNVALIDATED)"
+        )
+    e2e_print(f"[WARN] {KNOWN_LIMITATION}")
+    e2e_print(f"[WARN] {FACENET_UNCERTAIN_GAP}")
+    e2e_print("[WARN] Challenge 2 voice: NOT_IMPLEMENTED - never auto-passed")
+    e2e_print(
+        "[INFO] Challenge 1 only when PAD=UNCERTAIN + FaceNet=MATCH (not REAL+MATCH)"
+    )
+    recenter_enabled = not bool(getattr(args, "no_post_c1_recenter", False))
+    recenter_cfg = PostC1RecenterConfig(
+        max_abs_yaw=float(
+            getattr(args, "post_c1_recenter_max_abs_yaw", DEFAULT_POST_C1_RECENTER_MAX_ABS_YAW)
+        ),
+        hold_s=float(
+            getattr(args, "post_c1_recenter_hold_s", DEFAULT_POST_C1_RECENTER_HOLD_S)
+        ),
+        timeout_s=float(
+            getattr(
+                args, "post_c1_recenter_timeout_s", DEFAULT_POST_C1_RECENTER_TIMEOUT_S
+            )
+        ),
+    )
+    if recenter_enabled:
+        e2e_print(
+            "[INFO] Post-C1 recenter ON "
+            f"(max_abs_yaw={recenter_cfg.max_abs_yaw} "
+            f"hold_s={recenter_cfg.hold_s} timeout_s={recenter_cfg.timeout_s}; "
+            "pose reacquire only — FaceNet/PAD thresholds unchanged)"
+        )
+    else:
+        e2e_print(
+            "[WARN] Post-C1 recenter OFF — immediate fresh PAD after gesture "
+            "(known DeepFace profile-crop failure mode)"
+        )
+    facenet_preprocess = str(
+        getattr(args, "facenet_preprocess", "opencv")
+    ).strip().lower()
+    e2e_print(
+        f"[INFO] FaceNet preprocess={facenet_preprocess} "
+        f"(continuity min_valid={RESEARCH_CONTINUITY.min_valid_facenet} "
+        f"trailing_match={RESEARCH_CONTINUITY.min_trailing_match} "
+        f"max_tail_age_frames={RESEARCH_CONTINUITY.max_tail_age_frames})"
+    )
+    if facenet_preprocess == "scrfd_align":
+        e2e_print(
+            "[WARN] scrfd_align requires a matching proposed gallery "
+            "(data/identity_calibration/enrollments_proposed_scrfd_align.json) "
+            "via --enrollment-db; legacy enrollments.json embeddings are "
+            "OpenCV-preprocess and will mis-compare"
+        )
 
     enroll_path = Path(args.enrollment_db)
     db = load_enrollments(enroll_path)
     identities = db.get("identities") or {}
+    n_ids = len(identities)
     n_emb = sum(identity_embedding_count(db, i) for i in identities)
     if n_emb <= 0:
         print(f"[FAIL] No enrollments in {enroll_path}", file=sys.stderr)
         return 2
+    print(
+        f"[INFO] Enrollment gallery path={enroll_path} "
+        f"identities={n_ids} embeddings={n_emb} "
+        f"ids={list(identities.keys())}"
+    )
 
     detector = create_scrfd_detector()
     # Pipeline used for Challenge 1 interactive re-eval (single-frame diagnostic).
@@ -444,12 +790,47 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     pipeline.warm_up()
     fasnet: FasNetLiveness = pipeline.fasnet
     facenet: FaceNetIdentity = pipeline.facenet
+    print(
+        f"[INFO] FaceNet backend={facenet.backend} "
+        f"gallery identities={n_ids} embeddings={n_emb} "
+        f"research_min_query_embed_norm={RESEARCH_MIN_QUERY_EMBED_NORM}"
+    )
+    for ident_id in identities:
+        low = gallery_low_norm_indices(
+            pipeline.enrollment_index, identity_id=ident_id, norm_max=6.0
+        )
+        if low:
+            print(
+                f"[WARN] Gallery identity={ident_id} has {len(low)} low-norm "
+                f"(<6.0) embeddings at indices {[i for i, _ in low]} "
+                f"(norms={[round(n, 3) for _, n in low]}). "
+                f"Collapsed DeepFace fallback queries can MATCH these under thr 9.0."
+            )
+
+    diag_capture_dir: Path | None = getattr(args, "facenet_diag_capture_dir", None)
+    diag_capture_mode = getattr(args, "facenet_diag_capture_mode", "suspect")
+    diag_opencv_always = bool(getattr(args, "facenet_diag_opencv", False))
+    if diag_capture_dir is not None:
+        print(
+            f"[INFO] FaceNet diag capture dir={diag_capture_dir} "
+            f"mode={diag_capture_mode} (C=force capture once)"
+        )
 
     pad_buf = FrozenPadWindowBuffer()
-    attempt = AttemptState()
+    attempt = AttemptState(identity_agg_policy=identity_agg)
     attempt.log("session start")
+    capture_once = False
+    post_c1_recenter: PostC1RecenterTracker | None = None
 
     cap = _open_camera(args.camera)
+    # Best-effort backend label for Camo / MSMF / DSHOW debugging.
+    backend_name = type(cap).__name__
+    try:
+        api = int(cap.get(cv2.CAP_PROP_BACKEND))
+        backend_name = f"{backend_name}/api={api}"
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[INFO] Camera opened index={args.camera} capture={backend_name}")
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
 
     last_eval_t = 0.0
@@ -497,6 +878,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     _reset_attempt(attempt, pad_buf)
                 if key in (ord("d"), ord("D")):
                     debug = not debug
+                if key in (ord("c"), ord("C")):
+                    capture_once = True
+                    attempt.log("diag capture armed (next FaceNet eval)")
                 if preview_window_closed(WINDOW):
                     break
                 continue
@@ -547,7 +931,34 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 attempt.last_decision = route.decision
                 attempt.last_reason = route.reason
                 attempt.phase = route.phase
-                if route.phase == E2EPhase.COLLECTING_POST_C1_PAD:
+                if route.phase == E2EPhase.RECENTERING_POST_C1:
+                    attempt.post_challenge1 = True
+                    attempt.invalid_retries = 0
+                    attempt.distances_in_window.clear()
+                    attempt.facenet_eval_diags.clear()
+                    pad_buf.reset()
+                    if recenter_enabled:
+                        post_c1_recenter = PostC1RecenterTracker(config=recenter_cfg)
+                        post_c1_recenter.start()
+                        attempt.recenter_note = "face the camera"
+                        attempt.log(
+                            "post-C1: recenter before fresh PAD "
+                            f"(max_abs_yaw={recenter_cfg.max_abs_yaw} "
+                            f"hold_s={recenter_cfg.hold_s} "
+                            f"timeout_s={recenter_cfg.timeout_s})"
+                        )
+                        if not args.no_tts:
+                            speak_instruction("Face the camera", blocking=True)
+                    else:
+                        # Explicit A/B escape hatch — known failure mode if yawed.
+                        attempt.phase = E2EPhase.COLLECTING_POST_C1_PAD
+                        attempt.window_index = attempt.windows_completed + 1
+                        attempt.last_reason = "challenge1_gesture_ok_collect_fresh_pad"
+                        attempt.log(
+                            f"post-C1: collecting fresh PAD window "
+                            f"#{attempt.window_index} (recenter disabled)"
+                        )
+                elif route.phase == E2EPhase.COLLECTING_POST_C1_PAD:
                     attempt.post_challenge1 = True
                     attempt.invalid_retries = 0
                     pad_buf.reset()
@@ -579,6 +990,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 cv2.imshow(WINDOW, blank)
             else:
                 camera_state = "frames_ok"
+                attempt.frame_seq += 1
+                frame_seq = attempt.frame_seq
                 now = time.perf_counter()
                 if now - last_eval_t >= eval_interval_s:
                     last_eval_t = now
@@ -606,10 +1019,115 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                             else E2EPhase.COLLECTING_PAD
                         )
 
-                    if face_decision == "FACE_OK" and face_count == 1 and det.faces:
+                    # Return-to-center (post-C1 or unsupported-pose): no PAD/FaceNet yet.
+                    if attempt.phase in (
+                        E2EPhase.RECENTERING_POST_C1,
+                        E2EPhase.RECENTERING_UNSUPPORTED_POSE,
+                    ):
+                        yaw_now: float | None = None
+                        if (
+                            face_decision == "FACE_OK"
+                            and face_count == 1
+                            and det.faces
+                        ):
+                            f0 = det.faces[0]
+                            box_xyxy = (
+                                int(f0.x1),
+                                int(f0.y1),
+                                int(f0.x2),
+                                int(f0.y2),
+                            )
+                            _lm = getattr(f0, "landmarks", None)
+                            pose = (
+                                pose_from_landmarks(_lm)
+                                if _lm is not None
+                                else None
+                            )
+                            yaw_now = float(pose.yaw) if pose is not None else None
+                            # Live FasNet for HUD only — not entered into PAD buffer.
+                            fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                            attempt.live_fasnet_class = fas.predicted_class.value
+                            attempt.live_fasnet_real = fas.real_score_avg
+                            attempt.live_fasnet_spoof = fas.spoof_score_combined
+                        if post_c1_recenter is None:
+                            post_c1_recenter = PostC1RecenterTracker(
+                                config=recenter_cfg
+                            )
+                            post_c1_recenter.start()
+                            if (
+                                attempt.phase == E2EPhase.RECENTERING_UNSUPPORTED_POSE
+                                and not args.no_tts
+                            ):
+                                speak_instruction("Face the camera", blocking=True)
+                        rc = post_c1_recenter.observe(
+                            face_count=face_count if face_decision == "FACE_OK" else 0,
+                            yaw=yaw_now,
+                        )
+                        yaw_s = f"{yaw_now:+.3f}" if yaw_now is not None else "—"
+                        attempt.recenter_note = (
+                            f"{rc.value} yaw={yaw_s} "
+                            f"hold={post_c1_recenter.hold_elapsed_s:.2f}/"
+                            f"{recenter_cfg.hold_s:.2f}s "
+                            f"t={post_c1_recenter.elapsed_s:.1f}/"
+                            f"{recenter_cfg.timeout_s:.1f}s"
+                        )
+                        if rc == RecenterStatus.READY:
+                            # Always a fresh PAD/identity window — no inherited L2.
+                            recenter_from = attempt.phase
+                            if recenter_from == E2EPhase.RECENTERING_POST_C1:
+                                attempt.phase = E2EPhase.COLLECTING_POST_C1_PAD
+                            else:
+                                attempt.phase = (
+                                    E2EPhase.COLLECTING_POST_C1_PAD
+                                    if attempt.post_challenge1
+                                    else E2EPhase.COLLECTING_PAD
+                                )
+                            attempt.window_index = attempt.windows_completed + 1
+                            attempt.last_reason = (
+                                "pose_recenter_ok_collect_fresh_pad"
+                            )
+                            attempt.invalid_retries = 0
+                            attempt.unsupported_pose_count = 0
+                            attempt.other_invalid_count = 0
+                            attempt.identity = None
+                            attempt.last_facenet_frame_seq = None
+                            attempt.last_facenet_embed_norm = None
+                            attempt.last_evidence_freshness = "missing"
+                            pad_buf.reset()
+                            attempt.distances_in_window.clear()
+                            attempt.facenet_eval_diags.clear()
+                            attempt._prev_facenet_l2 = None
+                            attempt._prev_facenet_norm = None
+                            attempt._prev_facenet_frame_seq = None
+                            attempt.log(
+                                f"pose recenter READY yaw={yaw_s} — "
+                                f"collecting fresh PAD window #{attempt.window_index} "
+                                f"phase={attempt.phase.value} "
+                                "(evidence cleared; continuity still required)"
+                            )
+                            post_c1_recenter = None
+                        elif rc == RecenterStatus.TIMEOUT:
+                            attempt.phase = E2EPhase.DENY
+                            attempt.last_decision = E2EDecision.DENY
+                            attempt.last_reason = "pose_recenter_timeout"
+                            attempt.final_at_utc = utc_now_iso()
+                            attempt.distances_in_window.clear()
+                            attempt.facenet_eval_diags.clear()
+                            attempt.log(
+                                f"pose recenter TIMEOUT yaw={yaw_s} — DENY "
+                                "(fail closed; FaceNet evidence gates unchanged)"
+                            )
+                            post_c1_recenter = None
+                        # Skip FaceNet/PAD accumulation while recentering.
+                    elif (
+                        collecting
+                        and face_decision == "FACE_OK"
+                        and face_count == 1
+                        and det.faces
+                    ):
                         f0 = det.faces[0]
                         box_xyxy = (int(f0.x1), int(f0.y1), int(f0.x2), int(f0.y2))
-                        # FasNet on full frame (native crops) — always for PAD.
+                        # FasNet on full frame (native crops) - always for PAD.
                         fas = fasnet.analyze_full_frame(frame, f0.bbox)
                         fas_err = fas.error
                         fas_class = fas.predicted_class.value
@@ -619,31 +1137,322 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                         attempt.live_fasnet_real = real_avg
                         attempt.live_fasnet_spoof = spoof_c
 
-                        # FaceNet independent of FasNet prediction.
+                        # Research fail-closed FaceNet evidence.
+                        # Default/opencv: DeepFace conf<=0 fallback never enters
+                        # distances_in_window.
+                        # Optional scrfd_align: SCRFD 5-pt warp → ONNX (no OpenCV
+                        # redetect); use with proposed SCRFD gallery.
                         crop = _crop_face(frame, f0)
-                        if crop is not None:
-                            match = facenet.match_crop(
+                        _lm = getattr(f0, "landmarks", None)
+                        pose = (
+                            pose_from_landmarks(_lm)
+                            if _lm is not None
+                            else None
+                        )
+                        preprocess_mode = str(
+                            getattr(args, "facenet_preprocess", "opencv")
+                        ).strip().lower()
+                        if preprocess_mode == "scrfd_align":
+                            ev = evaluate_research_facenet_evidence_scrfd(
+                                frame,
+                                _lm,
+                                onnx_fwd=facenet._onnx_fwd,
+                                min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                            )
+                        else:
+                            ev = evaluate_research_facenet_evidence(
                                 crop,
+                                facenet=facenet,
+                                opencv_extract_diag_fn=opencv_extract_diag,
+                                min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                            )
+                        if not ev.usable_for_match:
+                            attempt.last_evidence_freshness = f"invalid:{ev.status}"
+                            if reason_is_unsupported_pose(ev.reason):
+                                attempt.unsupported_pose_count += 1
+                            else:
+                                attempt.other_invalid_count += 1
+                            attempt.log(
+                                f"FACENET_INVALID frame=#{frame_seq} "
+                                f"window=#{attempt.window_index} "
+                                f"status={ev.status} reason={ev.reason} "
+                                f"ocv_conf={ev.opencv_confidence} "
+                                f"ocv_eyes={ev.opencv_has_eyes} "
+                                f"(omitted from identity window evidence)"
+                            )
+                            if diag_capture_dir is not None and (
+                                capture_once or diag_capture_mode in ("suspect", "all")
+                            ):
+                                stem = (
+                                    f"{utc_now_iso().replace(':', '')}"
+                                    f"_f{frame_seq}_w{attempt.window_index}_invalid"
+                                )
+                                fa = ev.opencv_facial_area or {}
+                                paths = save_diag_capture(
+                                    diag_capture_dir,
+                                    frame_bgr=frame,
+                                    crop_bgr=crop,
+                                    meta={
+                                        "attempt_id": attempt.attempt_id,
+                                        "status": ev.status,
+                                        "reason": ev.reason,
+                                        "opencv_confidence": ev.opencv_confidence,
+                                        "opencv_has_eyes": ev.opencv_has_eyes,
+                                        "yaw": (
+                                            pose.yaw
+                                            if pose
+                                            else fa.get("yaw")
+                                        ),
+                                        "pitch": (
+                                            pose.pitch
+                                            if pose
+                                            else fa.get("pitch")
+                                        ),
+                                        "interocular": (
+                                            pose.interocular
+                                            if pose
+                                            else fa.get("interocular")
+                                        ),
+                                        "opencv_facial_area": fa,
+                                        "post_challenge1": attempt.post_challenge1,
+                                        "phase": attempt.phase.value,
+                                        "unsupported_pose": reason_is_unsupported_pose(
+                                            ev.reason
+                                        ),
+                                    },
+                                    stem=stem,
+                                )
+                                attempt.log(
+                                    f"DIAG_CAPTURE wrote {[str(p.name) for p in paths]}"
+                                )
+                                capture_once = False
+                        else:
+                            emb = ev.embedding
+                            assert emb is not None
+                            emb_norm = float(ev.embed_norm or 0.0)
+                            attempt.last_facenet_embed_norm = emb_norm
+                            match = match_identity(
+                                emb,
                                 pipeline.enrollments,
                                 threshold=MATCH_THRESHOLD,
                                 enrollment_index=pipeline.enrollment_index,
                             )
-                            if match.error is None and match.best_distance is not None:
+                            if match.best_distance is not None:
+                                hit = nearest_gallery_hit(
+                                    emb, pipeline.enrollment_index
+                                )
+                                l2_f = float(match.best_distance)
+                                dirty_hit, dirty_reason = (
+                                    match_to_low_norm_gallery_is_invalid(
+                                        gallery_norm=hit.gallery_norm,
+                                        distance=l2_f,
+                                    )
+                                )
                                 live_distance = match.best_distance
-                                live_recognized = bool(match.recognized)
-                                if collecting:
-                                    attempt.distances_in_window.append(
-                                        (
-                                            float(match.best_distance),
-                                            match.best_identity_candidate
-                                            or match.identity,
+                                # Optional extra opencv dump when verbose.
+                                ocv_conf = ev.opencv_confidence
+                                ocv_eyes = ev.opencv_has_eyes
+                                if diag_opencv_always and crop is not None:
+                                    try:
+                                        ocv = opencv_extract_diag(crop)
+                                        ocv_conf = ocv.get("confidence", ocv_conf)
+                                        ocv_eyes = ocv.get("has_eyes", ocv_eyes)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                collapsed = suspect_collapsed_embed(
+                                    embed_norm=emb_norm,
+                                    l2=l2_f,
+                                    gallery_norm=hit.gallery_norm,
+                                    opencv_confidence=ocv_conf,
+                                    opencv_has_eyes=ocv_eyes,
+                                )
+                                crop_hash = (
+                                    crop_content_sha256_12(crop)
+                                    if crop is not None
+                                    else None
+                                )
+                                if dirty_hit:
+                                    # Real face + OpenCV conf>0 can still hit dirty
+                                    # gallery[22]-class vectors (frames #5/#27).
+                                    live_recognized = False
+                                    attempt.last_evidence_freshness = (
+                                        "invalid:low_norm_gallery_hit"
+                                    )
+                                    attempt.log(
+                                        f"FACENET_INVALID frame=#{frame_seq} "
+                                        f"window=#{attempt.window_index} "
+                                        f"status=invalid_low_norm_gallery_hit "
+                                        f"reason={dirty_reason} "
+                                        f"gal_idx={hit.gallery_index} "
+                                        f"L2={l2_f:.4f} emb_norm={emb_norm:.3f} "
+                                        f"ocv_conf={ocv_conf} ocv_eyes={ocv_eyes} "
+                                        f"(omitted from identity window evidence)"
+                                    )
+                                    if diag_capture_dir is not None and (
+                                        capture_once
+                                        or diag_capture_mode in ("suspect", "all")
+                                        or collapsed
+                                    ):
+                                        stem = (
+                                            f"{utc_now_iso().replace(':', '')}"
+                                            f"_f{frame_seq}_w{attempt.window_index}"
+                                            f"_dirtygal"
+                                        )
+                                        paths = save_diag_capture(
+                                            diag_capture_dir,
+                                            frame_bgr=frame,
+                                            crop_bgr=crop,
+                                            meta={
+                                                "attempt_id": attempt.attempt_id,
+                                                "status": "invalid_low_norm_gallery_hit",
+                                                "reason": dirty_reason,
+                                                "gallery_index": hit.gallery_index,
+                                                "gallery_norm": hit.gallery_norm,
+                                                "l2": l2_f,
+                                                "embed_norm": emb_norm,
+                                                "opencv_confidence": ocv_conf,
+                                                "opencv_has_eyes": ocv_eyes,
+                                            },
+                                            stem=stem,
+                                        )
+                                        attempt.log(
+                                            "DIAG_CAPTURE wrote "
+                                            f"{[str(p.name) for p in paths]}"
+                                        )
+                                        capture_once = False
+                                else:
+                                    live_recognized = bool(match.recognized)
+                                    attempt.last_facenet_frame_seq = frame_seq
+                                    attempt.last_evidence_freshness = "fresh_valid"
+                                    rich = FaceNetEvalDiag(
+                                        frame_seq=frame_seq,
+                                        window_index=attempt.window_index,
+                                        face_count=face_count,
+                                        face_decision=face_decision,
+                                        bbox_xyxy=box_xyxy,
+                                        yaw=pose.yaw if pose else None,
+                                        pitch=pose.pitch if pose else None,
+                                        interocular=(
+                                            pose.interocular if pose else None
+                                        ),
+                                        crop_w=(
+                                            int(crop.shape[1])
+                                            if crop is not None
+                                            else None
+                                        ),
+                                        crop_h=(
+                                            int(crop.shape[0])
+                                            if crop is not None
+                                            else None
+                                        ),
+                                        crop_mean=ev.crop_mean,
+                                        crop_std=ev.crop_std,
+                                        crop_sha256_12=crop_hash,
+                                        embed_norm=emb_norm,
+                                        l2=l2_f,
+                                        recognized=bool(match.recognized),
+                                        cand=match.best_identity_candidate,
+                                        gallery_index=hit.gallery_index,
+                                        gallery_norm=hit.gallery_norm,
+                                        opencv_extract_confidence=ocv_conf,
+                                        opencv_has_eyes=ocv_eyes,
+                                        opencv_facial_area=ev.opencv_facial_area,
+                                        suspect_collapsed_embed=collapsed,
+                                        evidence_tag="valid_evidence",
+                                        freshness="fresh_valid",
+                                    )
+                                    diag = {
+                                        "frame_seq": frame_seq,
+                                        "l2": l2_f,
+                                        "recognized": bool(match.recognized),
+                                        "cand": match.best_identity_candidate,
+                                        "embed_norm": emb_norm,
+                                        "gallery_index": hit.gallery_index,
+                                        "gallery_norm": hit.gallery_norm,
+                                        "yaw": rich.yaw,
+                                        "pitch": rich.pitch,
+                                        "crop_sha256_12": crop_hash,
+                                        "suspect_collapsed": collapsed,
+                                        "evidence_status": "valid",
+                                        "window": attempt.window_index,
+                                        "attempt_id": attempt.attempt_id,
+                                    }
+                                    if collecting:
+                                        attempt.distances_in_window.append(
+                                            (
+                                                l2_f,
+                                                match.best_identity_candidate
+                                                or match.identity,
+                                            )
+                                        )
+                                        attempt.facenet_eval_diags.append(diag)
+                                        attempt.log(
+                                            f"FACENET_EVAL frame=#{frame_seq} "
+                                            f"window=#{attempt.window_index} "
+                                            f"L2={l2_f:.4f} "
+                                            f"rec={match.recognized} "
+                                            f"cand={match.best_identity_candidate} "
+                                            f"emb_norm={emb_norm:.3f} "
+                                            f"gal_idx={hit.gallery_index} "
+                                            f"gal_norm={hit.gallery_norm} "
+                                            f"yaw={rich.yaw} pitch={rich.pitch} "
+                                            f"fresh=fresh_valid"
+                                        )
+                                        attempt.log(diag_to_log_line(rich))
+                                        _note_facenet_continuity(
+                                            attempt,
+                                            frame_seq=frame_seq,
+                                            l2=l2_f,
+                                            emb_norm=emb_norm,
+                                        )
+                                    do_capture = bool(
+                                        diag_capture_dir is not None
+                                        and (
+                                            capture_once
+                                            or diag_capture_mode == "all"
+                                            or (
+                                                diag_capture_mode == "suspect"
+                                                and collapsed
+                                            )
+                                            or (
+                                                diag_capture_mode == "key"
+                                                and capture_once
+                                            )
                                         )
                                     )
+                                    if do_capture and diag_capture_dir is not None:
+                                        stem = (
+                                            f"{utc_now_iso().replace(':', '')}"
+                                            f"_f{frame_seq}_w{attempt.window_index}"
+                                        )
+                                        paths = save_diag_capture(
+                                            diag_capture_dir,
+                                            frame_bgr=frame,
+                                            crop_bgr=crop,
+                                            meta={
+                                                "attempt_id": attempt.attempt_id,
+                                                **{
+                                                    k: (
+                                                        list(v)
+                                                        if isinstance(v, tuple)
+                                                        else v
+                                                    )
+                                                    for k, v in rich.__dict__.items()
+                                                },
+                                            },
+                                            stem=stem,
+                                        )
+                                        attempt.log(
+                                            "DIAG_CAPTURE wrote "
+                                            f"{[str(p.name) for p in paths]}"
+                                        )
+                                        capture_once = False
                     elif face_decision != "FACE_OK":
                         fas_class = None
                         attempt.live_fasnet_class = None
                         attempt.live_fasnet_real = None
                         attempt.live_fasnet_spoof = None
+                        attempt.last_evidence_freshness = "no_face"
 
                     if collecting:
                         row = eval_from_observation(
@@ -707,6 +1516,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 _reset_attempt(attempt, pad_buf)
             if key in (ord("d"), ord("D")):
                 debug = not debug
+            if key in (ord("c"), ord("C")):
+                capture_once = True
+                attempt.log("diag capture armed (next FaceNet eval)")
             if preview_window_closed(WINDOW):
                 break
     finally:
@@ -768,6 +1580,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.35,
         help="Pause after TTS before move window opens",
+    )
+    p.add_argument(
+        "--post-c1-recenter-timeout-s",
+        type=float,
+        default=DEFAULT_POST_C1_RECENTER_TIMEOUT_S,
+        help="Max seconds to reacquire frontal pose after Challenge 1 (fail closed)",
+    )
+    p.add_argument(
+        "--post-c1-recenter-hold-s",
+        type=float,
+        default=DEFAULT_POST_C1_RECENTER_HOLD_S,
+        help="Seconds of continuous frontal pose required before post-C1 PAD",
+    )
+    p.add_argument(
+        "--post-c1-recenter-max-abs-yaw",
+        type=float,
+        default=DEFAULT_POST_C1_RECENTER_MAX_ABS_YAW,
+        help=(
+            "SCRFD landmark |yaw| band for facing-camera after C1 "
+            "(pose reacquire only; not a FaceNet threshold)"
+        ),
+    )
+    p.add_argument(
+        "--no-post-c1-recenter",
+        action="store_true",
+        help=(
+            "Disable post-C1 return-to-center (A/B only; known DeepFace "
+            "profile-crop failure mode)"
+        ),
+    )
+    p.add_argument(
+        "--facenet-preprocess",
+        choices=["opencv", "scrfd_align"],
+        default="opencv",
+        help=(
+            "Research FaceNet preprocess: 'opencv' = legacy SCRFD-crop + "
+            "DeepFace OpenCV redetect; 'scrfd_align' = SCRFD 5-pt warp into "
+            "FaceNet 160 (use with enrollments_proposed_scrfd_align.json)"
+        ),
+    )
+    p.add_argument(
+        "--facenet-window-agg",
+        choices=[IDENTITY_AGG_MIN, IDENTITY_AGG_MEDIAN],
+        default=IDENTITY_AGG_MIN,
+        help=(
+            "Research FaceNet PAD-window aggregation: "
+            "'min' (default legacy) or experimental 'median' "
+            "(MATCH iff median L2 < 9.0). Does not change gallery or threshold."
+        ),
+    )
+    p.add_argument(
+        "--facenet-diag-opencv",
+        action="store_true",
+        help=(
+            "Research: always log DeepFace opencv extract_faces confidence/eyes "
+            "(extra cost). Otherwise only on emb_norm<6.5 or L2<5."
+        ),
+    )
+    p.add_argument(
+        "--facenet-diag-capture-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in local directory for frame/crop JPEG + JSON sidecars on "
+            "suspect collapsed embeds or when pressing C. Never uploads."
+        ),
+    )
+    p.add_argument(
+        "--facenet-diag-capture-mode",
+        choices=["suspect", "key", "all"],
+        default="suspect",
+        help=(
+            "When --facenet-diag-capture-dir is set: save on suspect collapses "
+            "(default), only on C key, or every FaceNet eval (noisy)."
+        ),
     )
     return p
 
