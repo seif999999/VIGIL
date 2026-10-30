@@ -60,7 +60,7 @@ def classify_deny_kind(final_decision: str, reason: str) -> str:
     r = (reason or "").lower()
     if r == "pad_spoof" or r.startswith("challenge1_spoof"):
         return DENY_SPOOF
-    if r == "unknown_identity":
+    if r in ("unknown_identity", "identity_changed_after_c1"):
         return DENY_UNKNOWN_IDENTITY
     if r.startswith(("pad_invalid", "pad_error")):
         return DENY_NO_FACE

@@ -34,7 +34,8 @@ from challenge1_tts import speak_instruction
 from fasnet_decision_policy import evaluate_fasnet_policy
 
 # Research-mode defaults (physical testing — not production).
-RESEARCH_C1_N_STEPS = 1
+RESEARCH_C1_N_STEPS = 2  # default for the Webots demo; --c1-steps 1 still works
+RESEARCH_C1_MAX_STEPS = 2
 RESEARCH_C1_STEP_TIMEOUT_MS = 18000.0
 RESEARCH_C1_BASELINE_MS = 700.0
 RESEARCH_C1_HOLD_MS = 400.0
@@ -70,18 +71,35 @@ def research_challenge1_config(
     )
 
 
+def sample_instruction_sequence_research(
+    n_steps: int = RESEARCH_C1_N_STEPS,
+    *,
+    rng=None,
+) -> tuple[HeadDirection, ...]:
+    """1 or 2 ordered LEFT/RIGHT instructions (UP/DOWN disabled here).
+
+    With 2 steps the second direction differs from the first, so the result is
+    (LEFT, RIGHT) or (RIGHT, LEFT) in random order. Does not call production
+    ``sample_instruction_sequence`` (which also draws UP/DOWN for
+    live_friend_auth).
+    """
+    n = int(n_steps)
+    if n < 1 or n > RESEARCH_C1_MAX_STEPS:
+        raise ValueError(f"n_steps must be 1..{RESEARCH_C1_MAX_STEPS} (got {n_steps})")
+    r = rng or secrets.SystemRandom()
+    first = r.choice(RESEARCH_C1_DIRECTIONS)
+    if n == 1:
+        return (first,)
+    rest = [d for d in RESEARCH_C1_DIRECTIONS if d != first]
+    return (first, r.choice(rest))
+
+
 def sample_single_instruction(
     *,
     rng=None,
 ) -> tuple[HeadDirection, ...]:
-    """Exactly one LEFT/RIGHT instruction — multi-step and UP/DOWN disabled here.
-
-    Does not call production ``sample_instruction_sequence`` (which still
-    draws from all four directions for live_friend_auth).
-    """
-    assert RESEARCH_C1_N_STEPS == 1
-    r = rng or secrets.SystemRandom()
-    return (r.choice(RESEARCH_C1_DIRECTIONS),)
+    """Exactly one LEFT/RIGHT instruction (1-step research mode)."""
+    return sample_instruction_sequence_research(1, rng=rng)
 
 
 def draw_research_challenge1_hud(
@@ -147,17 +165,24 @@ def run_research_challenge1_interactive(
     timing: ResearchChallenge1Timing | None = None,
     speak: bool = True,
     interrupt_check: Callable[[], bool] | None = None,
+    n_steps: int = RESEARCH_C1_N_STEPS,
+    rng=None,
+    on_prompt: Callable[[int, int, HeadDirection, tuple[HeadDirection, ...]], None]
+    | None = None,
 ) -> Challenge1Result:
     """
-    Single-instruction Challenge 1 for research E2E.
+    1- or 2-step ordered Challenge 1 for research E2E.
 
-    Spoken instruction completes before WAIT_MOVE. Gesture alone never ACCEPT —
-    parent E2E tool still requires fresh frozen PAD + FaceNet after return.
+    Each step gets its own LISTEN prompt (HUD + blocking TTS) and its own move
+    window; ``on_prompt(step_index, n_steps, direction)`` fires once per step
+    just before the spoken prompt (plus the full planned sequence). Spoken instruction completes before
+    WAIT_MOVE. Gesture alone never ACCEPT — parent E2E tool still requires
+    fresh frozen PAD + FaceNet after return.
     """
     timing = timing or ResearchChallenge1Timing()
     config = research_challenge1_config(timing)
-    instructions = sample_single_instruction()
-    assert len(instructions) == 1
+    instructions = sample_instruction_sequence_research(n_steps, rng=rng)
+    assert len(instructions) == int(n_steps)
     session = Challenge1Session(
         instructions,
         config=config,
@@ -170,7 +195,8 @@ def run_research_challenge1_interactive(
 
     print(
         f"[RESEARCH-C1] session={session.session_id} "
-        f"single_instruction={instructions[0].value} "
+        f"steps={len(instructions)} "
+        f"sequence={'>'.join(d.value for d in instructions)} "
         f"move_timeout_ms={timing.step_timeout_ms:.0f} "
         f"blocking_tts={speak}"
     )
@@ -218,6 +244,13 @@ def run_research_challenge1_interactive(
             spoken_for_step = session.hud().current_index
             instr = session.instructions[session.hud().current_index]
             listen_mode = True
+            if on_prompt is not None:
+                try:
+                    on_prompt(
+                        spoken_for_step, len(instructions), instr, instructions
+                    )
+                except Exception as exc:  # noqa: BLE001 - hooks must not break C1
+                    print(f"[RESEARCH-C1] on_prompt hook failed: {exc}")
             # Show instruction before speech; do not open move window yet.
             draw_research_challenge1_hud(
                 frame,

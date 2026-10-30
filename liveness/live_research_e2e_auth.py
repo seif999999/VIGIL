@@ -61,6 +61,7 @@ from research_e2e_decision import (
     IdentityState,
     IdentityWindowSummary,
     compare_agg_decisions,
+    enforce_same_identity_after_c1,
     frozen_pad_banner,
     is_unsupported_pose_identity_gap,
     normalize_identity_agg_policy,
@@ -80,6 +81,7 @@ _BAR_FG = (0, 200, 255)
 from challenge1_pose import pose_from_landmarks
 from challenge1_tts import speak_instruction
 from research_e2e_challenge1 import (
+    RESEARCH_C1_N_STEPS,
     RESEARCH_C1_STEP_TIMEOUT_MS,
     ResearchChallenge1Timing,
     run_research_challenge1_interactive,
@@ -575,6 +577,19 @@ def _apply_pad_route(
         pose_recenter_count=attempt.pose_recenter_count,
         max_pose_recenters=DEFAULT_MAX_POSE_RECENTERS,
     )
+    route_pre_identity_check = route
+    route = enforce_same_identity_after_c1(
+        route,
+        identity=identity,
+        expected_identity=attempt.expected_identity,
+        post_challenge1=attempt.post_challenge1,
+    )
+    if route is not route_pre_identity_check:
+        attempt.log(
+            f"SAME_PERSON_GATE reject expected={attempt.expected_identity} "
+            f"post_c1_best={identity.best_identity} -> DENY "
+            f"({route.reason}; thresholds unchanged)"
+        )
     attempt.last_decision = route.decision
     attempt.last_reason = route.reason
     attempt.phase = route.phase
@@ -906,6 +921,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     timing=c1_timing,
                     speak=not args.no_tts,
                     interrupt_check=lambda: interrupt.is_set,
+                    n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
                 )
                 gesture_ok = bool(c1.succeeded_gesture)
                 fail = c1.fail_reason.value if c1.fail_reason else "NONE"
@@ -1556,6 +1572,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-tts",
         action="store_true",
         help="Disable Challenge 1 spoken instructions",
+    )
+    p.add_argument(
+        "--c1-steps",
+        type=int,
+        choices=[1, 2],
+        default=RESEARCH_C1_N_STEPS,
+        help=(
+            "Challenge 1 length: 2 = ordered LEFT/RIGHT pair in random order "
+            "(default, Webots demo); 1 = single LEFT or RIGHT"
+        ),
     )
     p.add_argument(
         "--c1-timeout-ms",

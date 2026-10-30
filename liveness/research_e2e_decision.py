@@ -424,6 +424,39 @@ def route_after_pad_window(
     )
 
 
+REASON_IDENTITY_CHANGED_AFTER_C1 = "identity_changed_after_c1"
+
+
+def enforce_same_identity_after_c1(
+    route: E2ERoute,
+    *,
+    identity: IdentityWindowSummary,
+    expected_identity: str | None,
+    post_challenge1: bool,
+) -> E2ERoute:
+    """Post-C1 ACCEPT requires the same enrolled person as before the challenge.
+
+    Wrapper OUTSIDE ``route_after_pad_window`` (frozen routing untouched): an
+    ACCEPT on the post-C1 window is downgraded to DENY when the window's
+    best_identity differs from the identity that triggered Challenge 1. A
+    missing expected identity fails closed. No threshold is involved.
+    """
+    if not post_challenge1 or route.decision != E2EDecision.ACCEPT:
+        return route
+    if expected_identity and identity.best_identity == expected_identity:
+        return route
+    return E2ERoute(
+        decision=E2EDecision.DENY,
+        phase=E2EPhase.DENY,
+        reason=REASON_IDENTITY_CHANGED_AFTER_C1,
+        pad_state=route.pad_state,
+        identity_state=route.identity_state,
+        identity_recognized=route.identity_recognized,
+        next_action="fail_closed_identity_changed_after_c1",
+        joint_summary=route.joint_summary,
+    )
+
+
 def route_after_challenge1(
     *,
     succeeded_gesture: bool,

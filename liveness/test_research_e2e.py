@@ -325,8 +325,10 @@ class DecisionRoutingTests(unittest.TestCase):
 
 
 class ResearchChallenge1Tests(unittest.TestCase):
-    def test_exactly_one_instruction_left_right_only(self) -> None:
-        self.assertEqual(RESEARCH_C1_N_STEPS, 1)
+    def test_single_instruction_left_right_only(self) -> None:
+        # Default is now 2 steps (Webots demo); 1-step stays available via
+        # sample_single_instruction / --c1-steps 1.
+        self.assertEqual(RESEARCH_C1_N_STEPS, 2)
         self.assertEqual(
             RESEARCH_C1_DIRECTIONS,
             (HeadDirection.LOOK_LEFT, HeadDirection.LOOK_RIGHT),

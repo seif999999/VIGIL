@@ -61,6 +61,12 @@ class ClassifyDenyKindTests(unittest.TestCase):
             classify_deny_kind("DENY", "unknown_identity"), DENY_UNKNOWN_IDENTITY
         )
 
+    def test_identity_changed_after_c1_is_unknown_identity(self) -> None:
+        self.assertEqual(
+            classify_deny_kind("DENY", "identity_changed_after_c1"),
+            DENY_UNKNOWN_IDENTITY,
+        )
+
     def test_no_face_is_not_spoof(self) -> None:
         for r in ("pad_invalid_retries_exhausted", "pad_error_retries_exhausted"):
             self.assertEqual(classify_deny_kind("DENY", r), DENY_NO_FACE)
