@@ -58,8 +58,8 @@ Robot {
   translation 0 0.06 0.74
   rotation 0 1 0 0
   name "VIGIL robot"
-  controller "vigil_camera"
-  supervisor FALSE
+  controller "vigil_robot_listener"
+  supervisor TRUE
   synchronization TRUE
   children [
     Transform {
