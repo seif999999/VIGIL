@@ -2,37 +2,46 @@
 
 The VIGIL research runner (liveness/live_research_e2e_auth.py
 --webots-host/--webots-port) is the TCP *client*; this controller is the
-*server*. It never streams camera frames and ignores the Webots camera.
+*server*. It ignores the Webots camera.
+
+Optional webcam preview: a second listener (default :5021, runner flag
+--webots-preview) receives small JPEG frames and shows the latest one above
+the status text. No preview connected (or a stale one) -> the display looks
+exactly as without it.
 
 Everything socket-related is non-blocking and runs inside the normal
-``robot.step`` loop, so it can never stall the simulation. Parsing and the
-state machine live in ``event_parser.py`` (pure, unit-tested).
+``robot.step`` loop, so it can never stall the simulation. Parsing, framing
+and the state machine live in pure modules (event_parser.py,
+preview_protocol.py, tcp_server.py), unit-tested without Webots.
 
 Env (all optional):
-  VIGIL_WEBOTS_LISTEN_HOST  default 127.0.0.1
-  VIGIL_WEBOTS_LISTEN_PORT  default 5020
-  VIGIL_WEBOTS_SNAPSHOT_DIR if set, save a 3D-view PNG after each state change
-                            (verification aid only)
+  VIGIL_WEBOTS_LISTEN_HOST   default 127.0.0.1
+  VIGIL_WEBOTS_LISTEN_PORT   default 5020
+  VIGIL_WEBOTS_PREVIEW_PORT  default 5021
+  VIGIL_WEBOTS_SNAPSHOT_DIR  if set, save a 3D-view PNG after each state change
+                             (verification aid only)
 """
 
 from __future__ import annotations
 
 import os
-import socket
-import time
+import tempfile
 from pathlib import Path
 
 from controller import Supervisor
 
 from event_parser import LineBuffer, RobotState, idle_state, parse_line, reduce, tick
+from preview_protocol import FrameBuffer, valid_preview_jpeg
+from tcp_server import NonBlockingServer
 
 HOST = os.environ.get("VIGIL_WEBOTS_LISTEN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VIGIL_WEBOTS_LISTEN_PORT", "5020"))
+PREVIEW_PORT = int(os.environ.get("VIGIL_WEBOTS_PREVIEW_PORT", "5021"))
 SNAPSHOT_DIR = os.environ.get("VIGIL_WEBOTS_SNAPSHOT_DIR")
 
-BIND_RETRY_S = 2.0
-MAX_RECV_PER_STEP = 64 * 1024
 MALFORMED_LOG_LIMIT = 20  # then stay quiet (counter keeps counting)
+PREVIEW_STALE_S = 1.5  # no new frame for this long -> hide the preview
+PREVIEW_LOG_LIMIT = 10
 FONT = "Lucida Console"  # monospaced -> predictable centering
 # Display sizes are in pixels: 0.6 em/char * 4/3 (pt->px) ~ 0.8; measured ~0.82
 # on R2025a/Windows. Too small clips/overlaps text; too large just shrinks it.
@@ -54,100 +63,77 @@ def _mix(a, b, t: float):
 
 # ------------------------------------------------------------------ network --
 class Listener:
-    """Non-blocking TCP server: one active client, newest connection wins."""
+    """Event port: newline-delimited JSON -> parsed event dicts."""
 
     def __init__(self, host: str, port: int) -> None:
-        self.host, self.port = host, port
-        self._srv: socket.socket | None = None
-        self._cli: socket.socket | None = None
         self._buf = LineBuffer()
-        self._next_bind = 0.0
-        self._bind_error_logged = False
-        self.bind_error: str | None = None
+        self._srv = NonBlockingServer(
+            host, port, name="events", log=log, on_connect=self._buf.reset
+        )
         self.malformed = 0
 
     @property
     def listening(self) -> bool:
-        return self._srv is not None
+        return self._srv.listening
 
-    def _try_bind(self) -> None:
-        now = time.monotonic()
-        if now < self._next_bind:
-            return
-        self._next_bind = now + BIND_RETRY_S
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind((self.host, self.port))  # no SO_REUSEADDR: detect a busy port
-            s.listen(1)
-            s.setblocking(False)
-        except OSError as exc:
-            s.close()
-            self.bind_error = str(exc)
-            if not self._bind_error_logged:
-                log(f"cannot listen on {self.host}:{self.port}: {exc} (retrying)")
-                self._bind_error_logged = True
-            return
-        self._srv = s
-        self.bind_error = None
-        self._bind_error_logged = False
-        log(f"listening on {self.host}:{self.port}")
-
-    def _drop_client(self, why: str) -> None:
-        if self._cli is not None:
-            try:
-                self._cli.close()
-            except OSError:
-                pass
-            self._cli = None
-            log(f"client disconnected ({why})")
+    @property
+    def bind_error(self):
+        return self._srv.bind_error
 
     def poll(self) -> list[dict]:
-        """Accept/recv without blocking. Returns newly parsed event dicts."""
-        if self._srv is None:
-            self._try_bind()
-            return []
-        try:  # newest connection replaces the old one (sender reconnects)
-            conn, addr = self._srv.accept()
-            conn.setblocking(False)
-            self._drop_client("replaced by new connection") if self._cli else None
-            self._cli = conn
-            self._buf.reset()
-            log(f"client connected from {addr[0]}:{addr[1]}")
-        except (BlockingIOError, InterruptedError):
-            pass
-        except OSError as exc:
-            log(f"accept error: {exc}")
         events: list[dict] = []
-        if self._cli is None:
-            return events
-        try:
-            data = self._cli.recv(MAX_RECV_PER_STEP)
-        except (BlockingIOError, InterruptedError):
-            return events
-        except OSError as exc:  # reset / aborted
-            self._drop_client(str(exc))
-            return events
-        if not data:
-            self._drop_client("closed by peer")
-            return events
-        for line in self._buf.feed(data):
-            res = parse_line(line)
-            if res.ok:
-                events.append(res.event)
-            else:
-                self.malformed += 1
-                if self.malformed <= MALFORMED_LOG_LIMIT:
-                    log(f"ignored line: {res.error}")
+        for chunk in self._srv.poll():
+            for line in self._buf.feed(chunk):
+                res = parse_line(line)
+                if res.ok:
+                    events.append(res.event)
+                else:
+                    self.malformed += 1
+                    if self.malformed <= MALFORMED_LOG_LIMIT:
+                        log(f"ignored line: {res.error}")
         return events
 
     def close(self) -> None:
-        self._drop_client("shutdown")
-        if self._srv is not None:
-            try:
-                self._srv.close()
-            except OSError:
-                pass
-            self._srv = None
+        self._srv.close()
+
+
+class PreviewListener:
+    """Preview port: framed JPEGs -> latest valid frame (bytes) + arrival time."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._buf = FrameBuffer()
+        self._srv = NonBlockingServer(
+            host, port, name="preview", log=log, on_connect=self._buf.reset
+        )
+        self.latest: bytes | None = None
+        self.seq = 0  # increments for every accepted frame
+        self.last_t = 0.0
+        self.rejected = 0
+
+    def poll(self, now: float) -> bool:
+        """True if a new valid frame arrived this step."""
+        got = False
+        for chunk in self._srv.poll():
+            for payload in self._buf.feed(chunk):
+                if valid_preview_jpeg(payload) is None:
+                    self.rejected += 1
+                    if self.rejected <= PREVIEW_LOG_LIMIT:
+                        log("preview: ignored a bad/oversized/truncated JPEG")
+                    continue
+                self.latest, self.last_t = payload, now
+                self.seq += 1
+                got = True
+        return got
+
+    def active(self, now: float) -> bool:
+        return (
+            self.latest is not None
+            and self._srv.client_connected
+            and (now - self.last_t) <= PREVIEW_STALE_S
+        )
+
+    def close(self) -> None:
+        self._srv.close()
 
 
 # ------------------------------------------------------------------- visuals --
@@ -176,16 +162,44 @@ def set_body(base_f, emis_f, rgb) -> None:
         emis_f.setSFColor([c * EMISSIVE_SHARE for c in rgb])
 
 
-def render_display(display, state: RobotState, footer: str = "") -> None:
+PREVIEW_W, PREVIEW_H, PREVIEW_Y = 160, 120, 4  # preview sits at the top, centred
+
+
+def load_preview_image(display, jpeg: bytes):
+    """Display image ref for a JPEG (Webots loads from a file), or None."""
+    path = os.path.join(tempfile.gettempdir(), "vigil_robot_preview.jpg")
+    try:
+        with open(path, "wb") as fh:
+            fh.write(jpeg)
+        ref = display.imageLoad(path)
+        return ref if ref else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def render_display(display, state: RobotState, footer: str = "", preview_ref=None) -> None:
     w, h = display.getWidth(), display.getHeight()
     display.setAlpha(1.0)
     display.setColor(_rgb_int(state.bg_rgb))
     display.fillRectangle(0, 0, w, h)
 
+    # Text area: whole screen, or the part below the preview when one is shown.
+    top = 0
+    if preview_ref is not None:
+        px = (w - PREVIEW_W) // 2
+        display.imagePaste(preview_ref, px, PREVIEW_Y, False)
+        display.setColor(_rgb_int(state.fg_rgb))
+        display.drawRectangle(px - 1, PREVIEW_Y - 1, PREVIEW_W + 1, PREVIEW_H + 1)
+        top = PREVIEW_Y + PREVIEW_H + 6
+        footer = ""
+    area_h = h - top
+
     longest = max(sum(len(s.text) for s in line) for line in state.lines)
     size = max(12, min(34, int((w - 16) / (CHAR_W * max(longest, 1)))))
+    if preview_ref is not None:  # keep every line inside the lower area
+        size = max(12, min(size, int(area_h / (1.35 * len(state.lines)))))
     line_h = int(size * 1.35)
-    y = (h - line_h * len(state.lines)) // 2
+    y = top + (area_h - line_h * len(state.lines)) // 2
     display.setFont(FONT, size, True)
     for line in state.lines:
         total = int(sum(len(s.text) for s in line) * CHAR_W * size)
@@ -242,8 +256,10 @@ def main() -> None:
     # Camera intentionally never enabled: this controller ignores video.
 
     listener = Listener(HOST, PORT)
+    preview = PreviewListener(HOST, PREVIEW_PORT)
     state = idle_state(robot.getTime())
     shown: tuple | None = None
+    prev_key: tuple | None = None
     snap_countdown = -1
     snap_n = 0
     if SNAPSHOT_DIR:
@@ -267,14 +283,22 @@ def main() -> None:
             for ev in listener.poll():
                 state = reduce(state, ev, now)
             state = tick(state, now)
+            preview.poll(now)
+            preview_on = preview.active(now)
 
-            key = (state.kind, state.lines, state.body_rgb, footer_text())
+            key = (
+                state.kind, state.lines, state.body_rgb, footer_text(),
+                preview.seq if preview_on else None,
+            )
             if key != shown:
-                shown = key
+                prev_key, shown = shown, key
                 set_body(base_f, emis_f, state.body_rgb)
-                render_display(display, state, footer_text())
-                if state.kind != "idle" or snap_n == 0:
-                    log(describe(state))
+                ref = load_preview_image(display, preview.latest) if preview_on else None
+                render_display(display, state, footer_text(), ref)
+                if ref is not None:
+                    display.imageDelete(ref)
+                if prev_key is None or key[:4] != prev_key[:4]:
+                    log(describe(state))  # state changes only, not every preview frame
                 if SNAPSHOT_DIR:
                     snap_countdown = 4  # let the new frame render first
                     if base_f is not None:  # read the colour back from the scene
@@ -292,6 +316,7 @@ def main() -> None:
                 snap_countdown -= 1
     finally:
         listener.close()
+        preview.close()
 
 
 if __name__ == "__main__":

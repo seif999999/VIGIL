@@ -118,6 +118,7 @@ from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
+from webots_preview_sender import DEFAULT_PREVIEW_PORT, WebotsPreviewSender
 from research_facenet_evidence import (
     evaluate_research_facenet_evidence,
     evaluate_research_facenet_evidence_scrfd,
@@ -878,6 +879,14 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         pass
     print(f"[INFO] Camera opened index={args.camera} capture={backend_name}")
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    preview = None  # optional robot-display preview (off by default)
+    if getattr(args, "webots_preview", False):
+        preview = WebotsPreviewSender(
+            getattr(args, "webots_host", None) or "127.0.0.1",
+            int(getattr(args, "webots_preview_port", DEFAULT_PREVIEW_PORT)),
+        )
+        cap = preview.wrap(cap)
+        attempt.log(f"webots preview -> {preview.host}:{preview.port} (~5 fps, drop on failure)")
 
     last_eval_t = 0.0
     # 0 = evaluate every usable preview frame (tests / high-rate research).
@@ -1582,6 +1591,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         tele.ensure_finished(attempt)
         tele.abandon(attempt, "session_end")  # INCOMPLETE row if mid-attempt
         sender.close()
+        if preview is not None:
+            preview.close()
         try:
             cap.release()
         except Exception:  # noqa: BLE001
@@ -1637,6 +1648,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=WEBOTS_DEFAULT_PORT,
         help="Webots decision listener port (default %(default)s)",
+    )
+    p.add_argument(
+        "--webots-preview",
+        action="store_true",
+        help="Also send a small webcam preview (~160x120, ~5 fps) to the Webots "
+        "robot display (default: OFF; host = --webots-host or 127.0.0.1)",
+    )
+    p.add_argument(
+        "--webots-preview-port",
+        type=int,
+        default=DEFAULT_PREVIEW_PORT,
+        help="Webots preview listener port (default %(default)s)",
     )
     p.add_argument(
         "--c1-steps",

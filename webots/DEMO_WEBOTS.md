@@ -48,6 +48,11 @@ cd "C:\Users\smnam\OneDrive\Desktop\VIGIL IMPL\liveness"
 > `liveness/RESEARCH_E2E.md`. Replace them with your 28 Oct flags if they differ -
 > only `--webots-host/--webots-port/--c1-steps/--label` are needed for Webots.
 
+- **Optional webcam preview on the robot display** (OFF by default): add
+  `--webots-preview` (port `--webots-preview-port`, default 5021). A ~160x120
+  JPEG at ~5 fps is shown above the status text; frames are dropped silently if
+  Webots is not listening, and it never affects decisions or timing. Without it
+  (or if the stream stops) the display looks as described below.
 - Change `--label` per case: `REAL`, `UNENROLLED`, `PRINT`, `MOVING_PRINT`, `SCREEN`
   (ground truth written to every CSV row).
 - `--c1-steps 1` = one head-turn prompt; `2` = ordered LEFT/RIGHT pair.
@@ -63,6 +68,12 @@ python fake_event_sender.py --scenario all --delay 1.0
 ```
 
 Scenarios: `genuine_accept`, `spoof_deny`, `uncertain_challenge_accept`, `retry_deny`.
+
+Fake webcam preview (needs the same Webots world running; stop with Ctrl+C):
+
+```powershell
+python fake_preview_sender.py --seconds 30            # add --bad-every 9 to inject bad frames
+```
 
 ## 2. What the robot shows
 
@@ -119,7 +130,7 @@ Reset between cases with **R**; change `--label` by restarting the runner.
 | Robot shows a final state from a previous attempt | By design; it clears on the next `attempt_start` (press **R**). |
 
 Optional env vars (set before launching Webots): `VIGIL_WEBOTS_LISTEN_HOST`,
-`VIGIL_WEBOTS_LISTEN_PORT`, `VIGIL_WEBOTS_SNAPSHOT_DIR` (debug: saves a PNG of
+`VIGIL_WEBOTS_LISTEN_PORT`, `VIGIL_WEBOTS_PREVIEW_PORT`, `VIGIL_WEBOTS_SNAPSHOT_DIR` (debug: saves a PNG of
 the 3D view after each state change plus `body_color.log`).
 
 ## 5. What was verified (and what was not)
@@ -141,8 +152,15 @@ Display overlay (top-left), which shows the exact colours.
 The `PORT 5020 BUSY` footer was seen once by accident (a second Webots instance
 held the port).
 
-**Not** verified: a live webcam run with the real runner, and client reconnect
-in the running simulation (covered only by unit tests of the parser).
+Preview (seen in Webots with `fake_preview_sender.py`, see
+`screenshots/webots_preview.png`): a moving image with an advancing frame
+counter above the status text on both the Display overlay and the on-robot
+screen; injected bad/truncated JPEGs were ignored; when the stream ended the
+display returned to the normal centred text.
+
+**Not** verified: a live webcam run with the real runner (including
+`--webots-preview` with the real camera), and client reconnect in the running
+simulation (covered only by unit tests).
 
 ## 6. World fixes (found while verifying)
 
