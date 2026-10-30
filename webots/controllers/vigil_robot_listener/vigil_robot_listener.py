@@ -33,8 +33,10 @@ SNAPSHOT_DIR = os.environ.get("VIGIL_WEBOTS_SNAPSHOT_DIR")
 BIND_RETRY_S = 2.0
 MAX_RECV_PER_STEP = 64 * 1024
 MALFORMED_LOG_LIMIT = 20  # then stay quiet (counter keeps counting)
-FONT = "Lucida Console"  # monospaced -> predictable centering (~0.6 em/char)
-CHAR_W = 0.62
+FONT = "Lucida Console"  # monospaced -> predictable centering
+# Display sizes are in pixels: 0.6 em/char * 4/3 (pt->px) ~ 0.8; measured ~0.82
+# on R2025a/Windows. Too small clips/overlaps text; too large just shrinks it.
+CHAR_W = 0.82
 
 
 def log(msg: str) -> None:
@@ -242,6 +244,12 @@ def main() -> None:
                     log(describe(state))
                 if SNAPSHOT_DIR:
                     snap_countdown = 4  # let the new frame render first
+                    if base_f is not None:  # read the colour back from the scene
+                        with open(Path(SNAPSHOT_DIR) / "body_color.log", "a") as fh:
+                            fh.write(
+                                f"{state.kind} baseColor="
+                                f"{[round(c, 2) for c in base_f.getSFColor()]}\n"
+                            )
             if snap_countdown >= 0:
                 if snap_countdown == 0:
                     snap_n += 1
