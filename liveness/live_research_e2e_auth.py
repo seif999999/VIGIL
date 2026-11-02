@@ -34,6 +34,7 @@ from facenet_identity import (
     MATCH_THRESHOLD,
     MATCH_THRESHOLD_STATUS,
     FaceNetIdentity,
+    build_enrollment_index,
     identity_embedding_count,
     load_enrollments,
     match_identity,
@@ -127,6 +128,16 @@ from research_facenet_evidence import (
 )
 from research_facenet_scrfd_align import reason_is_unsupported_pose
 from research_identity_continuity import ContinuityConfig, assess_facenet_continuity
+from live_enrollment import (
+    DEFAULT_LIVE_ENROLLMENTS_PATH,
+    add_live_enroll_cli_args,
+    handle_live_clear_cli,
+    live_gallery_enabled,
+    load_live_enrollments,
+    merge_enrollment_galleries,
+    resolve_enroll_name,
+    run_live_enroll_loop,
+)
 
 WINDOW = "VIGIL Research E2E Auth"
 
@@ -812,6 +823,21 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
 
     enroll_path = Path(args.enrollment_db)
     db = load_enrollments(enroll_path)
+    live_path = Path(
+        getattr(args, "live_enrollments_path", None) or DEFAULT_LIVE_ENROLLMENTS_PATH
+    )
+    if live_gallery_enabled(args):
+        live_db = load_live_enrollments(live_path)
+        db = merge_enrollment_galleries(db, live_db)
+        n_live = sum(
+            identity_embedding_count(live_db, i)
+            for i in (live_db.get("identities") or {})
+        )
+        if n_live:
+            e2e_print(
+                f"[INFO] Merged live gallery {live_path} "
+                f"(embeddings={n_live}; in-memory only)"
+            )
     identities = db.get("identities") or {}
     n_ids = len(identities)
     n_emb = sum(identity_embedding_count(db, i) for i in identities)
@@ -835,6 +861,14 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     )
     print("[INFO] Warming FasNet + FaceNet...")
     pipeline.warm_up()
+    if live_gallery_enabled(args):
+        base_db = load_enrollments(enroll_path)
+        live_db = load_live_enrollments(live_path)
+        merged = merge_enrollment_galleries(base_db, live_db)
+        pipeline._enrollments = merged
+        pipeline._enrollment_index = build_enrollment_index(merged)
+        db = merged
+        identities = db.get("identities") or {}
     fasnet: FasNetLiveness = pipeline.fasnet
     facenet: FaceNetIdentity = pipeline.facenet
     print(
@@ -922,6 +956,47 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     box_xyxy: tuple[int, int, int, int] | None = None
     camera_state = "frames_ok"
 
+    def _try_live_enroll_key(key: int) -> None:
+        if not getattr(args, "live_enroll", False) or key not in (ord("e"), ord("E")):
+            return
+        name = resolve_enroll_name(
+            getattr(args, "enroll_name", ""),
+            set((pipeline.enrollments.get("identities") or {}).keys()),
+        )
+        if not name:
+            return
+        ok_enroll, msg = run_live_enroll_loop(
+            cap=cap,
+            window=WINDOW,
+            detector=detector,
+            fasnet=fasnet,
+            facenet=facenet,
+            identity=name,
+            live_path=live_path,
+            poll_key=poll_key_code,
+            interrupt_check=interrupt.is_set,
+            min_interval_s=eval_interval_s,
+            on_hold_telemetry=(
+                (lambda: tele.hold_events()) if tele is not None else None
+            ),
+            on_release_telemetry=(
+                (lambda: tele.release_events()) if tele is not None else None
+            ),
+        )
+        attempt.log(f"live_enroll {name}: {msg}")
+        if ok_enroll:
+            base_db = load_enrollments(enroll_path)
+            live_db = load_live_enrollments(live_path)
+            merged = merge_enrollment_galleries(base_db, live_db)
+            pipeline._enrollments = merged
+            pipeline._enrollment_index = build_enrollment_index(merged)
+            e2e_print(
+                f"[INFO] Gallery refreshed after live enroll "
+                f"(identities={len(merged.get('identities') or {})})"
+            )
+        else:
+            e2e_print(f"[FAIL] Live enroll: {msg}")
+
     try:
         while not interrupt.is_set:
             # Terminal phases: wait for R or quit
@@ -960,6 +1035,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 if key in (ord("c"), ord("C")):
                     capture_once = True
                     attempt.log("diag capture armed (next FaceNet eval)")
+                _try_live_enroll_key(key)
                 if preview_window_closed(WINDOW):
                     break
                 continue
@@ -1611,6 +1687,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             if key in (ord("c"), ord("C")):
                 capture_once = True
                 attempt.log("diag capture armed (next FaceNet eval)")
+            _try_live_enroll_key(key)
             if preview_window_closed(WINDOW):
                 break
     finally:
@@ -1664,6 +1741,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     add_attempt_log_cli_args(p)  # --label, --attempt-log-dir
+    add_live_enroll_cli_args(p)
     p.add_argument(
         "--webots-host",
         default=None,
@@ -1802,6 +1880,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if handle_live_clear_cli(args):
+        return 0
     interrupt = InterruptFlag()
     interrupt.install()
     code = 0

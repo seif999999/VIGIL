@@ -8,3 +8,7 @@ diagnostic_output/
 
 video_results/
 
+# Live research enrollments (embeddings only; never commit)
+data/identity_calibration/enrollments_live.json
+data/identity_calibration/live_enroll_log.jsonl
+

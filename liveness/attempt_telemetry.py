@@ -54,6 +54,7 @@ class AttemptTelemetry:
         self._clock = clock
         self._reset_counters()
         self.active = False
+        self._event_hold = False
 
     # -- counters -----------------------------------------------------------
     def _reset_counters(self) -> None:
@@ -64,8 +65,15 @@ class AttemptTelemetry:
         self._t0 = self._clock()
         self._finished = False
 
+    def hold_events(self) -> None:
+        """Suppress Webots/CSV final events during live enrollment."""
+        self._event_hold = True
+
+    def release_events(self) -> None:
+        self._event_hold = False
+
     def _emit(self, event: str, attempt: Any, **fields: Any) -> None:
-        if self.sender is None:
+        if self._event_hold or self.sender is None:
             return
         try:
             self.sender.emit(
@@ -96,12 +104,16 @@ class AttemptTelemetry:
 
     def abandon(self, attempt: Any, reason: str = "abandoned") -> None:
         """Attempt ended without a final decision (R pressed / session quit)."""
+        if self._event_hold:
+            return
         if self.active and not self._finished:
             self._finish(attempt, FINAL_INCOMPLETE, reason)
 
     # -- non-final events ---------------------------------------------------
     def on_route(self, attempt: Any, route: Any) -> None:
         """Called after every PAD window routing (final or not)."""
+        if self._event_hold:
+            return
         try:
             self.windows += 1
             decision = _val(route.decision)
@@ -164,6 +176,8 @@ class AttemptTelemetry:
     # -- final --------------------------------------------------------------
     def ensure_finished(self, attempt: Any) -> None:
         """Safety net for terminal phases that bypass ``on_route``."""
+        if self._event_hold:
+            return
         try:
             if self.active and not self._finished:
                 decision = _val(getattr(attempt, "last_decision", ""))
@@ -175,6 +189,8 @@ class AttemptTelemetry:
             pass
 
     def _finish(self, attempt: Any, final_decision: str, reason: str) -> None:
+        if self._event_hold:
+            return
         try:
             self._finished = True
             duration = self._clock() - self._t0
