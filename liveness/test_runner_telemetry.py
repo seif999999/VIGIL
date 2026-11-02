@@ -16,7 +16,7 @@ from live_research_e2e_auth import (
     build_arg_parser,
     main,
 )
-from research_e2e_decision import E2EPhase
+from research_e2e_decision import E2EDecision, E2EPhase
 from research_e2e_pad import FrozenPadWindowBuffer
 from test_webots_decision_sender import FakeSender
 
@@ -121,9 +121,70 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual((a.webots_host, a.webots_port, a.label), ("127.0.0.1", 6000, "PRINT"))
 
-    def test_passive_rejected_until_step3(self) -> None:
-        with self.assertRaises(SystemExit):
-            main(["--mode", "passive"])
+    def test_passive_mode_parses(self) -> None:
+        a = build_arg_parser().parse_args(["--mode", "passive"])
+        self.assertEqual(a.mode, "passive")
+
+
+class PassiveRunnerTelemetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.sender = FakeSender()
+        self.tele = AttemptTelemetry(
+            mode="passive",
+            c1_steps=None,
+            label="REAL",
+            sender=self.sender,
+            logger=AttemptLogger(self._td.name),
+        )
+        self.attempt = AttemptState(auth_mode="passive")
+        self.attempt.telemetry = self.tele
+        self.buf = FrozenPadWindowBuffer()
+        self.tele.start(self.attempt)
+
+    def _rows(self) -> list[dict]:
+        out: list[dict] = []
+        for p in sorted(Path(self._td.name).glob("attempts_*.csv")):
+            with p.open(newline="", encoding="utf-8") as f:
+                out.extend(csv.DictReader(f))
+        return out
+
+    def test_uncertain_match_denies_with_minimal_webots_events(self) -> None:
+        self.attempt.distances_in_window = [(6.0, "Seif")] * 5
+        self.attempt.facenet_eval_diags = [
+            {"frame_seq": i + 1, "l2": 6.0, "cand": "Seif"} for i in range(5)
+        ]
+        self.attempt.frame_seq = 5
+        _apply_pad_route(
+            self.attempt, self.buf, "UNCERTAIN", 0.88, n_valid=5, n_frames=5
+        )
+        self.assertEqual(self.attempt.phase, E2EPhase.DENY)
+        self.assertEqual(self.attempt.last_reason, "passive_pad_uncertain")
+        row = self._rows()[0]
+        self.assertEqual(row["mode"], "passive")
+        self.assertEqual(row["deny_kind"], "uncertain")
+        self.assertEqual(row["c1_steps"], "")
+        names = [e for e, _ in self.sender.events]
+        self.assertEqual(names, ["attempt_start", "decision", "attempt_end"])
+        self.assertTrue(self.sender.events[1][1]["final"])
+
+    def test_challenge_mode_unchanged_invalid_retry(self) -> None:
+        sender = FakeSender()
+        tele = AttemptTelemetry(
+            mode="challenge",
+            c1_steps=2,
+            sender=sender,
+            logger=AttemptLogger(self._td.name),
+        )
+        attempt = AttemptState(auth_mode="challenge")
+        attempt.telemetry = tele
+        buf = FrozenPadWindowBuffer()
+        tele.start(attempt)
+        _apply_pad_route(attempt, buf, "INVALID", None, n_valid=1, n_frames=3)
+        self.assertEqual(attempt.last_decision, E2EDecision.PENDING)
+        dec = [f for e, f in sender.events if e == "decision"]
+        self.assertEqual(dec[0]["decision"], "RETRY")
 
 
 if __name__ == "__main__":

@@ -40,14 +40,14 @@ class AttemptTelemetry:
         self,
         *,
         mode: str = "challenge",
-        c1_steps: int = 2,
+        c1_steps: int | None = 2,
         label: str = "",
         sender: WebotsDecisionSender | None = None,
         logger: AttemptLogger | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.mode = mode
-        self.c1_steps = int(c1_steps)
+        self.c1_steps = None if c1_steps is None else int(c1_steps)
         self.label = label
         self.sender = sender
         self.logger = logger

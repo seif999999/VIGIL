@@ -17,6 +17,7 @@ from attempt_logger import (
     DENY_NO_FACE,
     DENY_OTHER,
     DENY_SPOOF,
+    DENY_UNCERTAIN,
     DENY_UNKNOWN_IDENTITY,
     AttemptLogger,
     AttemptRecord,
@@ -85,12 +86,19 @@ class ClassifyDenyKindTests(unittest.TestCase):
             DENY_CHALLENGE_FAIL,
         )
 
+    def test_uncertain_passive_pad(self) -> None:
+        self.assertEqual(
+            classify_deny_kind("DENY", "passive_pad_uncertain"), DENY_UNCERTAIN
+        )
+
+    def test_no_face_reason(self) -> None:
+        self.assertEqual(classify_deny_kind("DENY", "no_face"), DENY_NO_FACE)
+
     def test_other(self) -> None:
         for r in (
             "identity_unavailable",
             "pose_recenter_timeout",
             "challenge1_cancelled",
-            "passive_uncertain_retries_exhausted",
         ):
             self.assertEqual(classify_deny_kind("DENY", r), DENY_OTHER, r)
 

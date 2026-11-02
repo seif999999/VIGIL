@@ -424,6 +424,49 @@ def route_after_pad_window(
     )
 
 
+REASON_PASSIVE_PAD_UNCERTAIN = "passive_pad_uncertain"
+REASON_PASSIVE_NO_FACE = "no_face"
+
+
+def apply_passive_mode_route(route: E2ERoute) -> E2ERoute:
+    """Binary passive auth: only REAL+MATCH ACCEPT; everything else DENY.
+
+    Wrapper outside ``route_after_pad_window`` — challenge routing stays frozen.
+    No Challenge 1, recenter, or PAD-window retries in passive mode.
+    """
+    if route.decision == E2EDecision.ACCEPT:
+        return route
+    if route.decision == E2EDecision.DENY:
+        return route
+
+    def _to_deny(reason: str, next_action: str = "fail_closed_passive") -> E2ERoute:
+        return E2ERoute(
+            decision=E2EDecision.DENY,
+            phase=E2EPhase.DENY,
+            reason=reason,
+            pad_state=route.pad_state,
+            identity_state=route.identity_state,
+            identity_recognized=route.identity_recognized,
+            next_action=next_action,
+            joint_summary=route.joint_summary,
+        )
+
+    if route.decision == E2EDecision.CHALLENGE1_REQUIRED:
+        return _to_deny(REASON_PASSIVE_PAD_UNCERTAIN)
+    if route.decision == E2EDecision.CHALLENGE2_UNAVAILABLE:
+        return _to_deny(route.reason or "passive_challenge2_blocked")
+    if route.decision == E2EDecision.RETRY:
+        st = (route.pad_state or "").upper()
+        if st in ("INVALID", "ERROR"):
+            return _to_deny(REASON_PASSIVE_NO_FACE, "fail_closed_no_face")
+        return _to_deny(route.reason or "passive_retry_denied")
+    if route.decision == E2EDecision.PENDING:
+        if route.phase == E2EPhase.RECENTERING_UNSUPPORTED_POSE:
+            return _to_deny("identity_unavailable", "fail_closed_no_facenet")
+        return _to_deny(route.reason or "passive_pending_denied")
+    return _to_deny(route.reason or "passive_deny")
+
+
 REASON_IDENTITY_CHANGED_AFTER_C1 = "identity_changed_after_c1"
 
 

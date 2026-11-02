@@ -9,7 +9,8 @@ evidence" is never counted as a spoof detection:
 
     spoof             PAD said SPOOF (reason ``pad_spoof``)
     unknown_identity  FaceNet confidently UNKNOWN (``unknown_identity``)
-    no_face           PAD INVALID/ERROR retries exhausted (no usable face frames)
+    no_face           PAD INVALID/ERROR or passive no usable face (``no_face``)
+    uncertain         passive PAD=UNCERTAIN (``passive_pad_uncertain``)
     challenge_fail    Challenge 1 failed, or C2 unavailable after C1
     other             anything else (e.g. identity_unavailable, pose recenter)
 
@@ -37,12 +38,14 @@ DENY_SPOOF = "spoof"
 DENY_UNKNOWN_IDENTITY = "unknown_identity"
 DENY_NO_FACE = "no_face"
 DENY_CHALLENGE_FAIL = "challenge_fail"
+DENY_UNCERTAIN = "uncertain"
 DENY_OTHER = "other"
 DENY_KINDS: tuple[str, ...] = (
     DENY_SPOOF,
     DENY_UNKNOWN_IDENTITY,
     DENY_NO_FACE,
     DENY_CHALLENGE_FAIL,
+    DENY_UNCERTAIN,
     DENY_OTHER,
 )
 
@@ -60,9 +63,11 @@ def classify_deny_kind(final_decision: str, reason: str) -> str:
     r = (reason or "").lower()
     if r == "pad_spoof" or r.startswith("challenge1_spoof"):
         return DENY_SPOOF
+    if r == "passive_pad_uncertain":
+        return DENY_UNCERTAIN
     if r in ("unknown_identity", "identity_changed_after_c1"):
         return DENY_UNKNOWN_IDENTITY
-    if r.startswith(("pad_invalid", "pad_error")):
+    if r == "no_face" or r.startswith(("pad_invalid", "pad_error")):
         return DENY_NO_FACE
     if r.startswith("challenge1_failed") or "challenge_2_not_implemented" in r:
         return DENY_CHALLENGE_FAIL

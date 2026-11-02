@@ -61,6 +61,7 @@ from research_e2e_decision import (
     IdentityState,
     IdentityWindowSummary,
     compare_agg_decisions,
+    apply_passive_mode_route,
     enforce_same_identity_after_c1,
     frozen_pad_banner,
     is_unsupported_pose_identity_gap,
@@ -188,6 +189,7 @@ class AttemptState:
     # Per-eval diagnostic rows for current window (no embeddings / images).
     facenet_eval_diags: list[dict[str, Any]] = field(default_factory=list)
     identity_agg_policy: str = IDENTITY_AGG_MIN
+    auth_mode: str = "challenge"
     # Optional observer (CSV log + Webots events); never affects decisions.
     telemetry: Any = field(default=None, repr=False)
     # Last FaceNet eval in this window (detect abrupt L2/norm jumps / dup frames).
@@ -602,6 +604,14 @@ def _apply_pad_route(
             f"post_c1_best={identity.best_identity} -> DENY "
             f"({route.reason}; thresholds unchanged)"
         )
+    if attempt.auth_mode == "passive":
+        route_pre_passive = route
+        route = apply_passive_mode_route(route)
+        if route is not route_pre_passive:
+            attempt.log(
+                f"PASSIVE_MODE binary deny ({route_pre_passive.decision.value}"
+                f"->{route.decision.value} reason={route.reason})"
+            )
     attempt.last_decision = route.decision
     attempt.last_reason = route.reason
     attempt.phase = route.phase
@@ -726,6 +736,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
+    run_mode = str(getattr(args, "mode", "challenge"))
     banner = frozen_pad_banner(identity_agg_policy=identity_agg)
     e2e_print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
     e2e_print(f"[INFO] stages={banner['stages']}")
@@ -746,9 +757,16 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     e2e_print(f"[WARN] {KNOWN_LIMITATION}")
     e2e_print(f"[WARN] {FACENET_UNCERTAIN_GAP}")
     e2e_print("[WARN] Challenge 2 voice: NOT_IMPLEMENTED - never auto-passed")
-    e2e_print(
-        "[INFO] Challenge 1 only when PAD=UNCERTAIN + FaceNet=MATCH (not REAL+MATCH)"
-    )
+    if run_mode == "passive":
+        e2e_print(
+            "[INFO] mode=passive: binary ACCEPT only on PAD=REAL + identity=MATCH "
+            "(continuity unchanged); all other outcomes DENY (no Challenge 1)"
+        )
+    else:
+        e2e_print(
+            "[INFO] Challenge 1 only when PAD=UNCERTAIN + FaceNet=MATCH "
+            "(not REAL+MATCH)"
+        )
     recenter_enabled = not bool(getattr(args, "no_post_c1_recenter", False))
     recenter_cfg = PostC1RecenterConfig(
         max_abs_yaw=float(
@@ -853,12 +871,17 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         int(getattr(args, "webots_port", WEBOTS_DEFAULT_PORT)),
     )
     tele = AttemptTelemetry(
-        mode=str(getattr(args, "mode", "challenge")),
-        c1_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
+        mode=run_mode,
+        c1_steps=(
+            None
+            if run_mode == "passive"
+            else int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS))
+        ),
         label=str(getattr(args, "label", "") or ""),
         sender=sender,
         logger=AttemptLogger(log_dir) if log_dir is not None else None,
     )
+    attempt.auth_mode = run_mode
     attempt.telemetry = tele
     attempt.log("session start")
     if sender.enabled:
@@ -941,8 +964,11 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     break
                 continue
 
-            # Launch Challenge 1 when required
-            if attempt.phase == E2EPhase.AWAITING_CHALLENGE1:
+            # Launch Challenge 1 when required (never in passive mode)
+            if (
+                attempt.auth_mode != "passive"
+                and attempt.phase == E2EPhase.AWAITING_CHALLENGE1
+            ):
                 attempt.phase = E2EPhase.CHALLENGE1_RUNNING
                 attempt.challenge1_note = "running..."
                 attempt.log(
@@ -1776,8 +1802,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if args.mode == "passive":
-        parser.error("--mode passive is not implemented yet (planned Step 3)")
     interrupt = InterruptFlag()
     interrupt.install()
     code = 0

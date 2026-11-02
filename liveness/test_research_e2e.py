@@ -17,10 +17,12 @@ from research_e2e_decision import (
     FACENET_UNCERTAIN_GAP,
     IDENTITY_AGG_MEDIAN,
     IDENTITY_AGG_MIN,
+    REASON_PASSIVE_PAD_UNCERTAIN,
     STAGE_STATUS,
     E2EDecision,
     E2EPhase,
     IdentityState,
+    apply_passive_mode_route,
     compare_agg_decisions,
     route_after_challenge1,
     route_after_pad_window,
@@ -175,6 +177,11 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertEqual(r.decision, E2EDecision.DENY)
         self.assertEqual(r.reason, "identity_unavailable")
 
+    def test_frozen_routing_unchanged_after_passive_wrapper_import(self) -> None:
+        idn = summarize_identity([(6.0, "Seif")])
+        raw = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
+        self.assertEqual(raw.decision, E2EDecision.CHALLENGE1_REQUIRED)
+
     def test_challenge1_gesture_gates_post_pad_never_accept(self) -> None:
         ok = route_after_challenge1(succeeded_gesture=True, fail_reason="NONE")
         # Recenter first — immediate COLLECTING while still yawed breaks DeepFace.
@@ -322,6 +329,46 @@ class DecisionRoutingTests(unittest.TestCase):
         r = route_after_pad_window(pad_state="REAL", identity=idn)
         self.assertEqual(r.decision, E2EDecision.DENY)
         self.assertEqual(r.reason, "unknown_identity")
+
+
+class PassiveModeRoutingTests(unittest.TestCase):
+    def test_real_match_accepts(self) -> None:
+        idn = summarize_identity([(4.0, "Seif")])
+        raw = route_after_pad_window(pad_state="REAL", identity=idn)
+        r = apply_passive_mode_route(raw)
+        self.assertEqual(r.decision, E2EDecision.ACCEPT)
+
+    def test_uncertain_match_denies_no_challenge(self) -> None:
+        idn = summarize_identity([(6.0, "Seif")])
+        raw = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
+        self.assertEqual(raw.decision, E2EDecision.CHALLENGE1_REQUIRED)
+        r = apply_passive_mode_route(raw)
+        self.assertEqual(r.decision, E2EDecision.DENY)
+        self.assertEqual(r.phase, E2EPhase.DENY)
+        self.assertEqual(r.reason, REASON_PASSIVE_PAD_UNCERTAIN)
+
+    def test_spoof_unknown_and_unavailable_deny(self) -> None:
+        for pad, dist in (("SPOOF", 4.0), ("REAL", 12.0)):
+            idn = summarize_identity([(dist, "Seif")])
+            r = apply_passive_mode_route(
+                route_after_pad_window(pad_state=pad, identity=idn)
+            )
+            self.assertEqual(r.decision, E2EDecision.DENY, pad)
+        idn = summarize_identity([])
+        r = apply_passive_mode_route(
+            route_after_pad_window(pad_state="REAL", identity=idn)
+        )
+        self.assertEqual(r.reason, "identity_unavailable")
+
+    def test_invalid_is_immediate_deny_no_retry(self) -> None:
+        idn = summarize_identity([(5.0, "Seif")])
+        raw = route_after_pad_window(
+            pad_state="INVALID", identity=idn, invalid_retry_count=0
+        )
+        self.assertEqual(raw.decision, E2EDecision.RETRY)
+        r = apply_passive_mode_route(raw)
+        self.assertEqual(r.decision, E2EDecision.DENY)
+        self.assertEqual(r.reason, "no_face")
 
 
 class ResearchChallenge1Tests(unittest.TestCase):
