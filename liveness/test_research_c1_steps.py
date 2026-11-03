@@ -134,6 +134,7 @@ class PerStepPromptDryRunTests(unittest.TestCase):
             baseline_ms=0.0,
             hold_ms=1.0,
             post_speech_pause_s=0.0,
+            step_pause_s=0.0,
         )
         with patch.object(c1mod.cv2, "imshow"), patch.object(
             c1mod.cv2, "waitKey", return_value=-1
@@ -177,6 +178,154 @@ class PerStepPromptDryRunTests(unittest.TestCase):
         self.assertTrue(result.succeeded_gesture)
         self.assertEqual(prompts, [(0, 1, L)])
         self.assertEqual(spoken, ["Look left"])
+
+
+class InterStepPauseTests(unittest.TestCase):
+    def test_two_step_pause_before_second_prompt(self) -> None:
+        t = {"now": 0.0}
+        events: list[tuple[float, str]] = []
+
+        def clock() -> float:
+            return t["now"]
+
+        def advance(dt: float) -> None:
+            t["now"] += dt
+
+        world = _World()
+        prompts: list[int] = []
+        spoken: list[str] = []
+        yaw_for = {L: 0.3, R: -0.3}
+
+        def on_prompt(i, n, d, seq):
+            events.append((t["now"], f"prompt_{i}"))
+            prompts.append(i)
+            world.yaw = yaw_for[d]
+
+        def speak(text, **kw):
+            events.append((t["now"], f"speak:{text}"))
+            spoken.append(text)
+            advance(0.5)
+
+        timing = ResearchChallenge1Timing(
+            step_timeout_ms=5000.0,
+            baseline_ms=0.0,
+            hold_ms=0.0,
+            post_speech_pause_s=0.0,
+            step_pause_s=2.5,
+        )
+        pipeline = SimpleNamespace(
+            face_detector=SimpleNamespace(detect=world.detect),
+            fasnet_policy=None,
+            process_verified_frame=lambda _f: SimpleNamespace(
+                fasnet=SimpleNamespace(predicted_class=FasNetClass.REAL),
+                identity=SimpleNamespace(
+                    error=None,
+                    recognized=True,
+                    identity="Seif",
+                    display_name="Seif",
+                    best_identity_candidate="Seif",
+                ),
+                detection=SimpleNamespace(face_count=1),
+                outcome=None,
+            ),
+        )
+        with patch.object(c1mod.cv2, "imshow"), patch.object(
+            c1mod.cv2, "waitKey", return_value=-1
+        ), patch.object(c1mod, "speak_instruction", side_effect=speak), patch.object(
+            c1mod,
+            "evaluate_fasnet_policy",
+            return_value=SimpleNamespace(auth_liveness_state=FasNetLivenessState.REAL),
+        ):
+            # Run in a thread-like manual pump: patch world to advance clock each read
+            orig_read = world.read
+
+            def read_adv():
+                advance(0.05)
+                return orig_read()
+
+            cap = SimpleNamespace(read=read_adv)
+            result = run_research_challenge1_interactive(
+                pipeline,
+                cap,
+                timing=timing,
+                speak=True,
+                n_steps=2,
+                rng=_FirstChoiceRng(),
+                on_prompt=on_prompt,
+                clock=clock,
+            )
+        self.assertTrue(result.succeeded_gesture)
+        self.assertEqual(prompts, [0, 1])
+        prompt_times = [e[0] for e in events if e[1].startswith("prompt_")]
+        self.assertGreaterEqual(prompt_times[1] - prompt_times[0], 2.5)
+        self.assertEqual(spoken, ["Look left", "Look right"])
+        for i in range(1, len(events)):
+            if events[i][1].startswith("speak:") and events[i - 1][1].startswith(
+                "speak:"
+            ):
+                self.assertGreater(events[i][0], events[i - 1][0])
+
+    def test_pause_zero_keeps_back_to_back_prompts_fast(self) -> None:
+        t = {"now": 0.0}
+
+        def clock() -> float:
+            return t["now"]
+
+        world = _World()
+        prompt_times: list[float] = []
+        yaw_for = {L: 0.3, R: -0.3}
+
+        def on_prompt(i, n, d, seq):
+            prompt_times.append(t["now"])
+            world.yaw = yaw_for[d]
+
+        def read_adv():
+            t["now"] += 0.002
+            return world.read()
+
+        cap = SimpleNamespace(read=read_adv)
+        timing = ResearchChallenge1Timing(
+            step_timeout_ms=5000.0,
+            baseline_ms=0.0,
+            hold_ms=1.0,
+            post_speech_pause_s=0.0,
+            step_pause_s=0.0,
+        )
+        pipeline = SimpleNamespace(
+            face_detector=SimpleNamespace(detect=world.detect),
+            fasnet_policy=None,
+            process_verified_frame=lambda _f: SimpleNamespace(
+                fasnet=SimpleNamespace(predicted_class=FasNetClass.REAL),
+                identity=SimpleNamespace(
+                    error=None,
+                    recognized=True,
+                    identity="Seif",
+                    display_name="Seif",
+                    best_identity_candidate="Seif",
+                ),
+                detection=SimpleNamespace(face_count=1),
+                outcome=None,
+            ),
+        )
+        with patch.object(c1mod.cv2, "imshow"), patch.object(
+            c1mod.cv2, "waitKey", return_value=-1
+        ), patch.object(c1mod, "speak_instruction", side_effect=lambda tx, **k: None), patch.object(
+            c1mod,
+            "evaluate_fasnet_policy",
+            return_value=SimpleNamespace(auth_liveness_state=FasNetLivenessState.REAL),
+        ):
+            run_research_challenge1_interactive(
+                pipeline,
+                cap,
+                timing=timing,
+                speak=True,
+                n_steps=2,
+                rng=_FirstChoiceRng(),
+                on_prompt=on_prompt,
+                clock=clock,
+            )
+        self.assertEqual(len(prompt_times), 2)
+        self.assertLess(prompt_times[1] - prompt_times[0], 2.0)
 
 
 class SameIdentityGateTests(unittest.TestCase):

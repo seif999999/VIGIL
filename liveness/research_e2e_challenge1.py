@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from auth_pipeline import FriendAuthPipeline
-from challenge1_pose import HeadDirection, PoseThresholds
+from challenge1_pose import HeadDirection, PoseThresholds, pose_from_landmarks
 from challenge1_runner import draw_challenge1_hud
 from challenge1_session import (
     Challenge1Config,
@@ -40,6 +40,10 @@ RESEARCH_C1_STEP_TIMEOUT_MS = 18000.0
 RESEARCH_C1_BASELINE_MS = 700.0
 RESEARCH_C1_HOLD_MS = 400.0
 RESEARCH_C1_POST_SPEECH_PAUSE_S = 0.35
+RESEARCH_C1_STEP_PAUSE_S_DEFAULT = 2.5
+RESEARCH_C1_RECENTER_BETWEEN_STEPS_DEFAULT = False
+RESEARCH_C1_INTER_STEP_RECENTER_MAX_ABS_YAW = 0.1
+RESEARCH_C1_INTER_STEP_RECENTER_TIMEOUT_S = 8.0
 
 # Active research selection pool only. LOOK_UP / LOOK_DOWN stay in
 # HeadDirection + pose validation for future experiments / production.
@@ -55,6 +59,23 @@ class ResearchChallenge1Timing:
     baseline_ms: float = RESEARCH_C1_BASELINE_MS
     hold_ms: float = RESEARCH_C1_HOLD_MS
     post_speech_pause_s: float = RESEARCH_C1_POST_SPEECH_PAUSE_S
+    step_pause_s: float = RESEARCH_C1_STEP_PAUSE_S_DEFAULT
+    recenter_between_steps: bool = RESEARCH_C1_RECENTER_BETWEEN_STEPS_DEFAULT
+    recenter_max_abs_yaw: float = RESEARCH_C1_INTER_STEP_RECENTER_MAX_ABS_YAW
+    recenter_timeout_s: float = RESEARCH_C1_INTER_STEP_RECENTER_TIMEOUT_S
+
+    def max_wall_s(self, n_steps: int) -> float:
+        """Worst-case wall time (move windows + baselines + inter-step guards)."""
+        n = max(1, int(n_steps))
+        move = n * (self.step_timeout_ms / 1000.0)
+        base = n * (self.baseline_ms / 1000.0)
+        gaps = max(0, n - 1) * max(0.0, self.step_pause_s)
+        recenters = (
+            max(0, n - 1) * self.recenter_timeout_s
+            if self.recenter_between_steps
+            else 0.0
+        )
+        return move + base + gaps + recenters
 
 
 def research_challenge1_config(
@@ -169,6 +190,7 @@ def run_research_challenge1_interactive(
     rng=None,
     on_prompt: Callable[[int, int, HeadDirection, tuple[HeadDirection, ...]], None]
     | None = None,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> Challenge1Result:
     """
     1- or 2-step ordered Challenge 1 for research E2E.
@@ -187,17 +209,61 @@ def run_research_challenge1_interactive(
         instructions,
         config=config,
         expected_identity=expected_identity,
+        clock=clock,
     )
     debug = False
     spoken_for_step = -1
     listen_mode = False
     move_window_s = timing.step_timeout_ms / 1000.0
+    inter_step_mode: str | None = None  # "recenter" | "pause"
+    inter_step_pause_started: float | None = None
+    inter_step_deadline: float | None = None
+    inter_step_step_i: int | None = None
+
+    def _inter_step_active() -> bool:
+        return inter_step_mode is not None
+
+    def _needs_inter_step_after_pass() -> bool:
+        if session._step_i >= len(instructions) - 1:
+            return False
+        if timing.step_pause_s <= 0 and not timing.recenter_between_steps:
+            return False
+        return True
+
+    def _begin_inter_step() -> None:
+        nonlocal inter_step_mode, inter_step_pause_started, inter_step_deadline
+        nonlocal inter_step_step_i
+        inter_step_step_i = session._step_i
+        inter_step_pause_started = None
+        if timing.recenter_between_steps:
+            inter_step_mode = "recenter"
+            inter_step_deadline = clock() + timing.recenter_timeout_s
+        else:
+            inter_step_mode = "pause"
+            inter_step_pause_started = clock()
+
+    def _finish_inter_step_and_advance() -> None:
+        nonlocal inter_step_mode, inter_step_pause_started, inter_step_deadline
+        nonlocal inter_step_step_i, spoken_for_step
+        session.advance_after_step_pass()
+        spoken_for_step = -1
+        inter_step_mode = None
+        inter_step_pause_started = None
+        inter_step_deadline = None
+        inter_step_step_i = None
+        print(
+            f"[RESEARCH-C1] inter-step pause complete "
+            f"({timing.step_pause_s:.1f}s) — next step baseline"
+        )
 
     print(
         f"[RESEARCH-C1] session={session.session_id} "
         f"steps={len(instructions)} "
         f"sequence={'>'.join(d.value for d in instructions)} "
         f"move_timeout_ms={timing.step_timeout_ms:.0f} "
+        f"step_pause_s={timing.step_pause_s:.1f} "
+        f"recenter_between={timing.recenter_between_steps} "
+        f"max_wall_s≈{timing.max_wall_s(len(instructions)):.1f} "
         f"blocking_tts={speak}"
     )
 
@@ -230,8 +296,53 @@ def run_research_challenge1_interactive(
         det = pipeline.face_detector.detect(frame)
         age_ms = (time.perf_counter() - t_cap) * 1000.0
         lm = None
+        yaw_now: float | None = None
         if det.face_count == 1:
             lm = det.faces[0].landmarks
+            if lm is not None:
+                pose = pose_from_landmarks(np.asarray(lm, dtype=np.float64))
+                if pose is not None:
+                    yaw_now = float(pose.yaw)
+
+        if _inter_step_active() and session.phase == Challenge1Phase.PASSED_STEP:
+            if inter_step_mode == "recenter":
+                centered = yaw_now is not None and abs(yaw_now) <= timing.recenter_max_abs_yaw
+                timed_out = (
+                    inter_step_deadline is not None and clock() >= inter_step_deadline
+                )
+                if centered or timed_out:
+                    inter_step_mode = "pause"
+                    inter_step_pause_started = clock()
+                    if timed_out and not centered:
+                        print(
+                            "[RESEARCH-C1] inter-step recenter timeout — "
+                            "continuing after pause"
+                        )
+            if inter_step_mode == "pause" and inter_step_pause_started is not None:
+                if clock() - inter_step_pause_started >= max(0.0, timing.step_pause_s):
+                    _finish_inter_step_and_advance()
+            draw_research_challenge1_hud(
+                frame,
+                session.hud(),
+                listen_mode=False,
+                move_window_s=move_window_s,
+                debug=debug,
+            )
+            if det.face_count == 1:
+                f = det.faces[0]
+                cv2.rectangle(
+                    frame,
+                    (int(f.x1), int(f.y1)),
+                    (int(f.x2), int(f.y2)),
+                    (0, 200, 255),
+                    2,
+                )
+            cv2.imshow(window, frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord("q"), ord("Q")):
+                session.cancel()
+                break
+            continue
 
         phase = session.observe_detection(
             face_count=det.face_count,
@@ -285,8 +396,16 @@ def run_research_challenge1_interactive(
             continue
 
         if phase == Challenge1Phase.PASSED_STEP:
-            session.advance_after_step_pass()
-            spoken_for_step = -1
+            if _needs_inter_step_after_pass():
+                if not _inter_step_active():
+                    _begin_inter_step()
+                    print(
+                        f"[RESEARCH-C1] step {session._step_i + 1}/{len(instructions)} "
+                        f"held — inter-step guard before next prompt"
+                    )
+            else:
+                session.advance_after_step_pass()
+                spoken_for_step = -1
 
         if session.phase == Challenge1Phase.REEVAL:
             # Diagnostic single-frame re-eval only; parent E2E still requires

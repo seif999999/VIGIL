@@ -1164,6 +1164,10 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     baseline_ms=float(args.c1_baseline_ms),
                     hold_ms=float(args.c1_hold_ms),
                     post_speech_pause_s=float(args.c1_post_speech_pause_s),
+                    step_pause_s=float(getattr(args, "c1_step_pause_s", 2.5)),
+                    recenter_between_steps=bool(
+                        getattr(args, "c1_recenter_between_steps", False)
+                    ),
                 )
                 c1 = run_research_challenge1_interactive(
                     pipeline,
@@ -1931,6 +1935,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.35,
         help="Pause after TTS before move window opens",
+    )
+    p.add_argument(
+        "--c1-step-pause-s",
+        type=float,
+        default=2.5,
+        help="Pause between Challenge 1 steps after hold (0 = off; default 2.5)",
+    )
+    p.add_argument(
+        "--c1-recenter-between-steps",
+        action="store_true",
+        help="Before inter-step pause, wait for yaw near center (bounded timeout)",
     )
     p.add_argument(
         "--post-c1-recenter-timeout-s",
