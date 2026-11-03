@@ -27,7 +27,7 @@ import numpy as np
 
 from analyze_fasnet_temporal_aggregation import _decide_from_real_mass
 from challenge1_pose import pose_from_landmarks
-from challenge1_tts import speak_instruction
+from challenge1_tts import prewarm_tts, speak_instruction
 from facenet_identity import (
     NEAR_DUPLICATE_DISTANCE,
     empty_enrollment_db,
@@ -85,6 +85,8 @@ ENROLL_TIMELINE: tuple[tuple[float, str], ...] = (
 )
 ENROLL_STALL_PROGRESS_S = 8.0
 ENROLL_STALL_MAX_PHRASES = 2
+# Max wait for first phrase playback before anchoring the 45s clock anyway.
+ENROLL_ANCHOR_MAX_WAIT_S = 1.5
 
 ENROLL_HINT_NONE = ""
 ENROLL_HINT_MOVE_CLOSER = "move_closer"
@@ -480,8 +482,10 @@ class EnrollSpeechSequencer:
         self,
         *,
         speak_fn: Callable[..., None] = speak_instruction,
+        on_playback_start: Callable[[str], None] | None = None,
     ) -> None:
         self._speak_fn = speak_fn
+        self._on_playback_start = on_playback_start
         self._q: queue.Queue[tuple[str, threading.Event | None]] = queue.Queue()
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -499,6 +503,8 @@ class EnrollSpeechSequencer:
             except queue.Empty:
                 continue
             try:
+                if self._on_playback_start is not None:
+                    self._on_playback_start(phrase)
                 self._speak_fn(phrase, blocking=True)
             except Exception as exc:  # noqa: BLE001
                 _log.warning("enrollment TTS failed (%s): %s", phrase, exc)
@@ -642,7 +648,19 @@ def run_live_enroll_loop(
     """
     if on_hold_telemetry is not None:
         on_hold_telemetry()
-    speech = EnrollSpeechSequencer(speak_fn=speak_fn)
+    prewarm_tts(background=True)
+    first_phrase = ENROLL_TIMELINE[0][1]
+    anchor_at: list[float | None] = [None]
+    anchor_event = threading.Event()
+
+    def _on_playback_start(phrase: str) -> None:
+        if phrase == first_phrase and not anchor_event.is_set():
+            anchor_at[0] = clock()
+            anchor_event.set()
+
+    speech = EnrollSpeechSequencer(
+        speak_fn=speak_fn, on_playback_start=_on_playback_start
+    )
     timeline_fired: set[float] = set()
     last_det: Any = SimpleNamespace(
         face_count=0, decision=SimpleNamespace(value="NO_FACE"), faces=[]
@@ -653,7 +671,10 @@ def run_live_enroll_loop(
         session = LiveEnrollmentCapture(
             identity=identity, target_count=LIVE_ENROLL_TARGET_COUNT
         )
-        session.t0 = clock()
+        speech.say(first_phrase)
+        anchor_event.wait(timeout=ENROLL_ANCHOR_MAX_WAIT_S)
+        session.t0 = float(anchor_at[0] if anchor_at[0] is not None else clock())
+        timeline_fired.add(ENROLL_TIMELINE[0][0])
         last_eval = 0.0
         last_progress_emit = -1
         last_count = 0

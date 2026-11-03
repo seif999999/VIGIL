@@ -28,6 +28,7 @@ import numpy as np
 
 from auth_pipeline import FriendAuthPipeline
 from challenge1_session import Challenge1FailReason
+from challenge1_tts import prewarm_tts
 from face_bridge import load_face_detector_module
 from facenet_identity import (
     DEFAULT_ENROLLMENT_PATH,
@@ -878,6 +879,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     )
     print("[INFO] Warming FasNet + FaceNet...")
     pipeline.warm_up()
+    if getattr(args, "live_enroll", False):
+        prewarm_tts(background=True)
     if ignore_base or live_gallery_enabled(args):
         base_db = empty_enrollment_db() if ignore_base else load_enrollments(enroll_path)
         live_db = (

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -15,8 +16,9 @@ import numpy as np
 from facenet_identity import build_enrollment_index, empty_enrollment_db
 from fasnet_liveness import FasNetClass, FasNetResult
 from live_enrollment import (
-    ENROLL_PHRASE_SUCCESS,
-    ENROLL_PHRASE_TRY_AGAIN,
+    ENROLL_ANCHOR_MAX_WAIT_S,
+    ENROLL_PHRASE_START,
+    ENROLL_TIMELINE,
     EnrollSpeechSequencer,
     LIVE_ENROLL_TARGET_COUNT,
     run_live_enroll_loop,
@@ -75,6 +77,38 @@ class RecordingSpeak:
 
 class RunnerPathEnrollTests(unittest.TestCase):
     """Same wiring as live_research_e2e_auth._try_live_enroll_key."""
+
+    def test_slow_first_tts_anchors_timeline_clock(self) -> None:
+        t = [0.0]
+        speak_starts: list[float] = []
+        anchor_at: list[float | None] = [None]
+        anchor_event = threading.Event()
+
+        def clock() -> float:
+            return t[0]
+
+        def speak(text: str, *, blocking: bool = False) -> None:
+            speak_starts.append(t[0])
+            if text == ENROLL_PHRASE_START:
+                t[0] += 1.2
+            t[0] += 0.2
+
+        def on_start(phrase: str) -> None:
+            if phrase == ENROLL_PHRASE_START and not anchor_event.is_set():
+                anchor_at[0] = clock()
+                anchor_event.set()
+
+        speech = EnrollSpeechSequencer(speak_fn=speak, on_playback_start=on_start)
+        speech.say(ENROLL_PHRASE_START)
+        anchor_event.wait(timeout=ENROLL_ANCHOR_MAX_WAIT_S)
+        self.assertIsNotNone(anchor_at[0])
+        t0 = float(anchor_at[0])
+        for mark, phrase in ENROLL_TIMELINE[1:]:
+            t[0] = t0 + mark - 0.01
+            speech.say(phrase)
+        speech.flush()
+        speech.shutdown(flush_first=False)
+        self.assertGreaterEqual(len(speech.spoken), 2)
 
     @patch("live_enrollment.LIVE_ENROLL_TARGET_COUNT", 3)
     @patch("live_enrollment.LIVE_ENROLL_TIMEOUT_S", 2.0)

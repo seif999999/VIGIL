@@ -11,6 +11,26 @@ import subprocess
 import threading
 from typing import Callable
 
+_prewarm_started = False
+_prewarm_lock = threading.Lock()
+
+
+def prewarm_tts(*, background: bool = True) -> None:
+    """Load SAPI / pyttsx3 once so the first user-facing phrase is not delayed."""
+    global _prewarm_started
+    with _prewarm_lock:
+        if _prewarm_started:
+            return
+        _prewarm_started = True
+
+    def _run() -> None:
+        speak_instruction(" ", blocking=True)
+
+    if background:
+        threading.Thread(target=_run, name="challenge1-tts-prewarm", daemon=True).start()
+    else:
+        _run()
+
 
 def _speak_powershell(text: str) -> bool:
     ps = shutil.which("powershell") or shutil.which("pwsh")
