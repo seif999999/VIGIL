@@ -34,6 +34,60 @@ def hud_mode_display_label(auth_mode: str) -> str:
     return "ACTIVE"
 
 
+def hud_real_person_label(
+    *,
+    pad_state: str,
+    face_decision: str = "",
+    face_count: int = 0,
+) -> str:
+    """PAD-driven live liveness line: YES / NO / UNSURE / -."""
+    if face_count == 0 or face_decision in ("NO_FACE", "NO_FRAME", "FACE_TOO_SMALL"):
+        return "-"
+    ps = (pad_state or "—").strip().upper()
+    if ps == "REAL":
+        return "YES"
+    if ps == "SPOOF":
+        return "NO"
+    if ps == "UNCERTAIN":
+        return "UNSURE"
+    if ps in ("INVALID", "ERROR"):
+        return "-"
+    return "-"
+
+
+def hud_known_person_label(
+    *,
+    identity_state: str | None,
+    matched_name: str | None = None,
+) -> str:
+    """Identity line: enrolled name, UNKNOWN, or -."""
+    st = (identity_state or "").strip().upper()
+    if st == "MATCH":
+        if matched_name:
+            return matched_name
+        return "UNKNOWN"
+    if st == "UNKNOWN":
+        return "UNKNOWN"
+    return "-"
+
+
+def resolve_hud_identity_state(
+    *,
+    identity_state: str | None,
+    matched_name: str | None,
+    live_recognized: bool | None,
+    live_matched_name: str | None,
+) -> tuple[str | None, str | None]:
+    """Prefer per-frame live identity during collection; else window summary."""
+    if live_recognized is True:
+        return "MATCH", live_matched_name or matched_name
+    if live_recognized is False:
+        return "UNKNOWN", None
+    if identity_state:
+        return identity_state, matched_name
+    return None, None
+
+
 def plain_language_reason(
     *,
     reason: str,
@@ -41,12 +95,16 @@ def plain_language_reason(
     face_decision: str = "",
     face_count: int = 0,
     pad_state: str = "",
+    real_person: str = "",
+    known_person: str = "",
 ) -> str:
     """Map internal reason codes to one short user-facing line."""
+    if real_person == "YES" and known_person == "UNKNOWN":
+        return "Real person, not recognized"
     r = (reason or "").lower()
     if phase == E2EPhase.ACCEPT or r in ("joint_confident_real_and_match",):
         return "Passed"
-    if "pad_spoof" in r or pad_state == "SPOOF":
+    if "pad_spoof" in r or pad_state == "SPOOF" or real_person == "NO":
         return "Not a live face"
     if "pad_invalid" in r or pad_state in ("INVALID", "ERROR"):
         return "Not a live face"
@@ -145,8 +203,10 @@ class SimpleHudModel:
     reason_line: str
     bar_frac: float
     bar_text: str
+    real_person: str
+    known_person: str
     live_score: str
-    identity_line: str
+    identity_distance: str
     time_to_decision_s: str
     mode_label: str
     title_color: tuple[int, int, int]
@@ -162,7 +222,9 @@ def build_simple_hud_model(
     live_fasnet_real: float | None,
     live_distance: float | None,
     live_recognized: bool | None,
-    identity_name: str | None,
+    identity_state: str | None,
+    matched_name: str | None,
+    live_matched_name: str | None,
     face_decision: str,
     face_count: int,
     pad_state: str,
@@ -185,6 +247,19 @@ def build_simple_hud_model(
     else:
         status, color = "CHECKING", HUD_CHECKING
 
+    id_st, id_name = resolve_hud_identity_state(
+        identity_state=identity_state,
+        matched_name=matched_name,
+        live_recognized=live_recognized,
+        live_matched_name=live_matched_name,
+    )
+    real_l = hud_real_person_label(
+        pad_state=pad_state,
+        face_decision=face_decision,
+        face_count=face_count,
+    )
+    known_l = hud_known_person_label(identity_state=id_st, matched_name=id_name)
+
     if phase in (E2EPhase.AWAITING_CHALLENGE1, E2EPhase.CHALLENGE1_RUNNING):
         reason = challenge1_note or "Follow the spoken direction"
     else:
@@ -194,16 +269,15 @@ def build_simple_hud_model(
             face_decision=face_decision,
             face_count=face_count,
             pad_state=pad_state,
+            real_person=real_l,
+            known_person=known_l,
         )
 
     live_s = f"{live_fasnet_real:.2f}" if live_fasnet_real is not None else "—"
-    if identity_name:
-        id_line = identity_name
-    elif live_distance is not None:
-        tag = "match" if live_recognized else "unknown"
-        id_line = f"L2 {live_distance:.1f} ({tag})"
+    if live_distance is not None:
+        id_dist = f"{live_distance:.1f}"
     else:
-        id_line = "—"
+        id_dist = "—"
 
     if phase in (E2EPhase.ACCEPT, E2EPhase.DENY, E2EPhase.CHALLENGE2_BLOCKED):
         t_dec = "0"
@@ -222,8 +296,10 @@ def build_simple_hud_model(
         reason_line=reason,
         bar_frac=bar_frac,
         bar_text=bar_text,
+        real_person=real_l,
+        known_person=known_l,
         live_score=live_s,
-        identity_line=id_line,
+        identity_distance=id_dist,
         time_to_decision_s=t_dec,
         mode_label=hud_mode_display_label(auth_mode),
         title_color=color,
@@ -273,8 +349,10 @@ def draw_simple_hud_panel(
         label=model.bar_text,
     )
     y += 4
+    y = put(f"Real person: {model.real_person}", y, HUD_WHITE, 0.44, 1)
+    y = put(f"Known person: {model.known_person}", y, HUD_WHITE, 0.44, 1)
     y = put(f"Live score: {model.live_score}", y, HUD_WHITE, 0.44, 1)
-    y = put(f"Identity: {model.identity_line}", y, HUD_WHITE, 0.44, 1)
+    y = put(f"Identity distance: {model.identity_distance}", y, HUD_WHITE, 0.44, 1)
     y = put(f"Time to decision: {model.time_to_decision_s}s", y, HUD_WHITE, 0.44, 1)
     put(f"Mode: {model.mode_label}", y, HUD_WHITE, 0.44, 1)
     put("Q/R  D=details", h - 18, HUD_WHITE, 0.38, 1)

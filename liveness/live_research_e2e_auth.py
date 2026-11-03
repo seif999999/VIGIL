@@ -278,6 +278,7 @@ def _draw_hud(
     face_count: int,
     live_distance: float | None,
     live_recognized: bool | None,
+    live_matched_name: str | None,
     camera_state: str,
     debug: bool,
 ) -> None:
@@ -286,6 +287,18 @@ def _draw_hud(
     elapsed_win = pad_buf.elapsed_s(perf_now)
     remain = max(0.0, FROZEN_PAD_WINDOW_S - elapsed_win)
     idn = attempt.identity
+    collecting = attempt.phase in (
+        E2EPhase.COLLECTING_PAD,
+        E2EPhase.COLLECTING_POST_C1_PAD,
+        E2EPhase.RETRY,
+    )
+    running_pad = attempt.pad_state
+    if collecting and pad_buf.n_frames() > 0:
+        running_pad = pad_buf.decide_current().state
+    elif face_count == 0 or face_decision not in ("FACE_OK",):
+        running_pad = "—"
+    id_state = idn.state.value if idn is not None else None
+    id_name = idn.best_identity if idn and idn.best_identity else None
     if not debug:
         model = build_simple_hud_model(
             phase=attempt.phase,
@@ -296,12 +309,12 @@ def _draw_hud(
             live_fasnet_real=attempt.live_fasnet_real,
             live_distance=live_distance,
             live_recognized=live_recognized,
-            identity_name=(
-                idn.best_identity if idn and idn.best_identity else None
-            ),
+            identity_state=id_state,
+            matched_name=id_name,
+            live_matched_name=live_matched_name,
             face_decision=face_decision,
             face_count=face_count,
-            pad_state=attempt.pad_state,
+            pad_state=running_pad,
             challenge1_note=attempt.challenge1_note,
         )
         draw_simple_hud_panel(frame, model)
@@ -1026,6 +1039,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     face_count = 0
     live_distance: float | None = None
     live_recognized: bool | None = None
+    live_matched_name: str | None = None
     box_xyxy: tuple[int, int, int, int] | None = None
     camera_state = "frames_ok"
 
@@ -1115,6 +1129,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     face_count=face_count,
                     live_distance=live_distance,
                     live_recognized=live_recognized,
+                    live_matched_name=live_matched_name,
                     camera_state=camera_state,
                     debug=debug,
                 )
@@ -1247,6 +1262,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     face_count=0,
                     live_distance=None,
                     live_recognized=None,
+                    live_matched_name=None,
                     camera_state=camera_state,
                     debug=debug,
                 )
@@ -1265,6 +1281,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     face_decision = det.decision.value
                     live_distance = None
                     live_recognized = None
+                    live_matched_name = None
                     box_xyxy = None
 
                     fas_class: str | None = None
@@ -1590,6 +1607,11 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                                         capture_once = False
                                 else:
                                     live_recognized = bool(match.recognized)
+                                    live_matched_name = (
+                                        match.best_identity
+                                        or match.best_identity_candidate
+                                        or match.identity
+                                    )
                                     attempt.last_facenet_frame_seq = frame_seq
                                     attempt.last_evidence_freshness = "fresh_valid"
                                     rich = FaceNetEvalDiag(
