@@ -749,6 +749,25 @@ class ApiMismatchSmokeTests(unittest.TestCase):
 
 
 class SessionLoopSmokeTests(unittest.TestCase):
+    class _StubDisplayLoop:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def suspend(self) -> None:
+            return None
+
+        def resume(self) -> None:
+            return None
+
+        def publish(self, snap) -> None:
+            return None
+
     def test_real_match_accepts_without_challenge1(self) -> None:
         import live_research_e2e_auth as mod
 
@@ -872,6 +891,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             patch.object(mod, "preview_window_closed", return_value=False),
             patch.object(FrozenPadWindowBuffer, "add", fast_window),
             patch.object(mod, "frame_is_usable", return_value=True),
+            patch.object(mod, "ResearchDisplayLoop", self._StubDisplayLoop),
         ):
             code = mod.run_session(args, interrupt)
 

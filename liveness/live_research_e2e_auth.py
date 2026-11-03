@@ -120,6 +120,7 @@ from research_facenet_diag import (
 from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
 from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
+from research_e2e_display import HudSnapshot, ResearchDisplayLoop
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
 from research_e2e_perf import LatestFrameReader, SessionProfiler
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
@@ -1029,8 +1030,60 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             int(getattr(args, "webots_preview_port", DEFAULT_PREVIEW_PORT)),
         )
         cap = preview.wrap(cap)
-        attempt.log(f"webots preview -> {preview.host}:{preview.port} (~5 fps, drop on failure)")
+        attempt.log(
+            f"webots preview -> {preview.host}:{preview.port} (~5 fps, drop on failure)"
+        )
+    display_loop: ResearchDisplayLoop | None = None
 
+    def _handle_session_key(key: int) -> None:
+        nonlocal debug, capture_once
+        if key in QUIT_KEY_CODES:
+            interrupt.set()
+        if key in (ord("r"), ord("R")):
+            _reset_attempt(attempt, pad_buf)
+        if key in (ord("d"), ord("D")):
+            debug = not debug
+        if key in (ord("c"), ord("C")):
+            capture_once = True
+            attempt.log("diag capture armed (next FaceNet eval)")
+        _try_live_enroll_key(key)
+
+    def _publish_hud(
+        *,
+        frame_ok: bool,
+        perf_now: float | None = None,
+    ) -> None:
+        if display_loop is None:
+            return
+        display_loop.publish(
+            HudSnapshot(
+                attempt=attempt,
+                pad_buf=pad_buf,
+                perf_now=perf_now if perf_now is not None else time.perf_counter(),
+                face_decision=face_decision,
+                face_count=face_count,
+                live_distance=live_distance,
+                live_recognized=live_recognized,
+                live_matched_name=live_matched_name,
+                box_xyxy=box_xyxy,
+                camera_state=camera_state if frame_ok else "waiting_for_frames",
+                debug=debug,
+            )
+        )
+
+    def _on_display_frame() -> None:
+        profiler.note_display_frame()
+
+    display_loop = ResearchDisplayLoop(
+        cap=cap,
+        window=WINDOW,
+        draw_hud_fn=_draw_hud,
+        poll_key_fn=poll_key_code,
+        on_key=_handle_session_key,
+        preview_closed_fn=preview_window_closed,
+        on_frame_shown=_on_display_frame,
+    )
+    display_loop.start()
     last_eval_t = 0.0
     # 0 = evaluate every usable preview frame (tests / high-rate research).
     eval_interval_s = max(0.0, float(args.min_interval_ms) / 1000.0)
@@ -1052,7 +1105,10 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         )
         if not name:
             return
-        ok_enroll, msg = run_live_enroll_loop(
+        if display_loop is not None:
+            display_loop.suspend()
+        try:
+            ok_enroll, msg = run_live_enroll_loop(
             cap=cap,
             window=WINDOW,
             detector=detector,
@@ -1085,7 +1141,10 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 else None
             ),
             enroll_debug=bool(getattr(args, "enroll_debug", False)),
-        )
+            )
+        finally:
+            if display_loop is not None:
+                display_loop.resume()
         attempt.log(f"live_enroll {name}: {msg}")
         if ok_enroll:
             base_db = (
@@ -1115,36 +1174,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             ):
                 tele.ensure_finished(attempt)  # logs/sends once per attempt
                 ok, frame = cap.read()
-                display = (
-                    frame.copy()
-                    if ok and frame is not None
-                    else np.zeros((480, 640, 3), dtype=np.uint8)
-                )
-                _draw_hud(
-                    display,
-                    attempt=attempt,
-                    pad_buf=pad_buf,
-                    perf_now=time.perf_counter(),
-                    face_decision=face_decision,
-                    face_count=face_count,
-                    live_distance=live_distance,
-                    live_recognized=live_recognized,
-                    live_matched_name=live_matched_name,
-                    camera_state=camera_state,
-                    debug=debug,
-                )
-                cv2.imshow(WINDOW, display)
-                key = poll_key_code(1)
-                if key in QUIT_KEY_CODES:
-                    break
-                if key in (ord("r"), ord("R")):
-                    _reset_attempt(attempt, pad_buf)
-                if key in (ord("d"), ord("D")):
-                    debug = not debug
-                if key in (ord("c"), ord("C")):
-                    capture_once = True
-                    attempt.log("diag capture armed (next FaceNet eval)")
-                _try_live_enroll_key(key)
+                _publish_hud(frame_ok=ok and frame is not None)
                 if preview_window_closed(WINDOW):
                     break
                 continue
@@ -1159,29 +1189,35 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 attempt.log(
                     f"starting Challenge 1 (expected_identity={attempt.expected_identity})"
                 )
-                c1_timing = ResearchChallenge1Timing(
-                    step_timeout_ms=float(args.c1_timeout_ms),
-                    baseline_ms=float(args.c1_baseline_ms),
-                    hold_ms=float(args.c1_hold_ms),
-                    post_speech_pause_s=float(args.c1_post_speech_pause_s),
-                    step_pause_s=float(getattr(args, "c1_step_pause_s", 2.5)),
-                    recenter_between_steps=bool(
-                        getattr(args, "c1_recenter_between_steps", False)
-                    ),
-                )
-                c1 = run_research_challenge1_interactive(
-                    pipeline,
-                    cap,
-                    window=WINDOW,
-                    expected_identity=attempt.expected_identity,
-                    timing=c1_timing,
-                    speak=not args.no_tts,
-                    interrupt_check=lambda: interrupt.is_set,
-                    n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
-                    on_prompt=lambda i, n, d, seq: tele.on_challenge_prompt(
-                        attempt, i, n, d, seq
-                    ),
-                )
+                if display_loop is not None:
+                    display_loop.suspend()
+                try:
+                    c1_timing = ResearchChallenge1Timing(
+                        step_timeout_ms=float(args.c1_timeout_ms),
+                        baseline_ms=float(args.c1_baseline_ms),
+                        hold_ms=float(args.c1_hold_ms),
+                        post_speech_pause_s=float(args.c1_post_speech_pause_s),
+                        step_pause_s=float(getattr(args, "c1_step_pause_s", 2.5)),
+                        recenter_between_steps=bool(
+                            getattr(args, "c1_recenter_between_steps", False)
+                        ),
+                    )
+                    c1 = run_research_challenge1_interactive(
+                        pipeline,
+                        cap,
+                        window=WINDOW,
+                        expected_identity=attempt.expected_identity,
+                        timing=c1_timing,
+                        speak=not args.no_tts,
+                        interrupt_check=lambda: interrupt.is_set,
+                        n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
+                        on_prompt=lambda i, n, d, seq: tele.on_challenge_prompt(
+                            attempt, i, n, d, seq
+                        ),
+                    )
+                finally:
+                    if display_loop is not None:
+                        display_loop.resume()
                 gesture_ok = bool(c1.succeeded_gesture)
                 fail = c1.fail_reason.value if c1.fail_reason else "NONE"
                 c1_out = c1.outcome.decision.value if c1.outcome else "None"
@@ -1256,21 +1292,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 ok, frame = cap.read()
             if not ok or frame is None or not frame_is_usable(frame):
                 camera_state = "waiting_for_frames"
-                blank = np.zeros((480, 640, 3), dtype=np.uint8)
-                _draw_hud(
-                    blank,
-                    attempt=attempt,
-                    pad_buf=pad_buf,
-                    perf_now=time.perf_counter(),
-                    face_decision="NO_FRAME",
-                    face_count=0,
-                    live_distance=None,
-                    live_recognized=None,
-                    live_matched_name=None,
-                    camera_state=camera_state,
-                    debug=debug,
-                )
-                cv2.imshow(WINDOW, blank)
+                _publish_hud(frame_ok=False)
             else:
                 camera_state = "frames_ok"
                 attempt.frame_seq += 1
@@ -1781,43 +1803,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                                 )
 
                 with profiler.stage("hud_imshow"):
-                    display = frame.copy()
-                    if box_xyxy is not None:
-                        x1, y1, x2, y2 = box_xyxy
-                        cv2.rectangle(
-                            display,
-                            (x1, y1),
-                            (x2, y2),
-                            (80, 220, 80) if live_recognized else (80, 80, 240),
-                            2,
-                        )
-                    _draw_hud(
-                        display,
-                        attempt=attempt,
-                        pad_buf=pad_buf,
-                        perf_now=time.perf_counter(),
-                        face_decision=face_decision,
-                        face_count=face_count,
-                        live_distance=live_distance,
-                        live_recognized=live_recognized,
-                        camera_state=camera_state,
-                        debug=debug,
-                    )
-                    cv2.imshow(WINDOW, display)
-                profiler.note_display_frame()
+                    _publish_hud(frame_ok=True, perf_now=now)
 
-            key = poll_key_code(1)
-            if key in QUIT_KEY_CODES:
-                break
-            if key in (ord("r"), ord("R")):
-                _reset_attempt(attempt, pad_buf)
-            if key in (ord("d"), ord("D")):
-                debug = not debug
-            if key in (ord("c"), ord("C")):
-                capture_once = True
-                attempt.log("diag capture armed (next FaceNet eval)")
-            _try_live_enroll_key(key)
-            if preview_window_closed(WINDOW):
+            if interrupt.is_set:
                 break
     finally:
         tele.ensure_finished(attempt)
@@ -1829,6 +1817,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             cap.release()
         except Exception:  # noqa: BLE001
             pass
+        if display_loop is not None:
+            display_loop.stop()
         try:
             cv2.destroyAllWindows()
         except Exception:  # noqa: BLE001

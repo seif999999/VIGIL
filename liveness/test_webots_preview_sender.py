@@ -234,6 +234,25 @@ class TapTests(unittest.TestCase):
 class RunnerIntegrationTests(unittest.TestCase):
     """run_session end-to-end (mocked camera/models) with the flag off / no listener."""
 
+    class _StubDisplayLoop:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def suspend(self) -> None:
+            return None
+
+        def resume(self) -> None:
+            return None
+
+        def publish(self, snap) -> None:
+            return None
+
     def _args(self, **extra):
         from research_e2e_decision import IDENTITY_AGG_MIN
 
@@ -292,6 +311,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             patch.object(mod, "poll_key_code", return_value=-1),
             patch.object(mod, "preview_window_closed", return_value=False),
             patch.object(mod, "frame_is_usable", return_value=True),
+            patch.object(mod, "ResearchDisplayLoop", self._StubDisplayLoop),
             patch.object(mod, "WebotsPreviewSender", side_effect=spy) as ctor,
         ):
             t0 = time.perf_counter()
