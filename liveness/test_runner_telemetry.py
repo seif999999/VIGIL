@@ -122,6 +122,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual((a.webots_host, a.webots_port, a.label), ("127.0.0.1", 6000, "PRINT"))
         b = build_arg_parser().parse_args(["--profile"])
         self.assertTrue(b.profile)
+        c = build_arg_parser().parse_args(["--mode", "active"])
+        self.assertEqual(c.mode, "active")
 
     def test_passive_mode_parses(self) -> None:
         a = build_arg_parser().parse_args(["--mode", "passive"])

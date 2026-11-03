@@ -43,6 +43,8 @@ from research_e2e_pad import (
     FROZEN_PAD_SPOOF_MIN,
     eval_from_observation,
 )
+from research_e2e_decision import E2EPhase
+from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel
 from research_facenet_diag import crop_content_sha256_12
 from research_facenet_evidence import RESEARCH_GALLERY_VECTOR_NORM_MIN
 from research_facenet_scrfd_align import embed_with_scrfd_align
@@ -604,17 +606,31 @@ def _print_enroll_reject_summary(session: LiveEnrollmentCapture) -> None:
     )
 
 
-def draw_live_enroll_overlay(frame: np.ndarray, cap: LiveEnrollmentCapture) -> None:
-    line = f"ENROLLING {cap.count}/{cap.target_count}"
-    cv2.putText(
-        frame,
-        line,
-        (12, 28),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (0, 255, 0) if cap.finish_ok() else (0, 220, 255),
-        2,
+def draw_live_enroll_overlay(
+    frame: np.ndarray,
+    cap: LiveEnrollmentCapture,
+    *,
+    elapsed_s: float,
+    auth_mode: str = "challenge",
+) -> None:
+    model = build_simple_hud_model(
+        phase=E2EPhase.COLLECTING_PAD,
+        last_reason="",
+        auth_mode=auth_mode,
+        pad_elapsed_s=0.0,
+        pad_remain_s=0.0,
+        live_fasnet_real=None,
+        live_distance=None,
+        live_recognized=None,
+        identity_name=None,
+        face_decision="FACE_OK",
+        face_count=1,
+        pad_state="—",
+        enroll_count=cap.count,
+        enroll_target=cap.target_count,
+        enroll_elapsed_s=elapsed_s,
     )
+    draw_simple_hud_panel(frame, model)
 
 
 def _enroll_failure_spoken_reason(session: LiveEnrollmentCapture, det: Any) -> str:
@@ -760,7 +776,7 @@ def run_live_enroll_loop(
                 speech.say_and_wait(reason)
                 speech.say_and_wait(ENROLL_PHRASE_TRY_AGAIN)
                 speech.shutdown(flush_first=False)
-                draw_live_enroll_overlay(display, session)
+                draw_live_enroll_overlay(display, session, elapsed_s=elapsed)
                 cv2.imshow(window, display)
                 poll_key(1)
                 if on_enroll_end is not None:
@@ -769,7 +785,7 @@ def run_live_enroll_loop(
                     False,
                     f"timeout: only {session.count}/{session.target_count} valid embeddings",
                 )
-            draw_live_enroll_overlay(display, session)
+            draw_live_enroll_overlay(display, session, elapsed_s=elapsed)
             cv2.imshow(window, display)
             key = poll_key(1) & 0xFF
             if key == 27:

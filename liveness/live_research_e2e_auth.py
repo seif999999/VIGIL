@@ -120,7 +120,7 @@ from research_facenet_diag import (
 from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
 from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
-from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel
+from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
 from research_e2e_perf import LatestFrameReader, SessionProfiler
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
@@ -291,6 +291,7 @@ def _draw_hud(
             phase=attempt.phase,
             last_reason=attempt.last_reason,
             auth_mode=attempt.auth_mode,
+            pad_elapsed_s=elapsed_win,
             pad_remain_s=remain,
             live_fasnet_real=attempt.live_fasnet_real,
             live_distance=live_distance,
@@ -369,6 +370,7 @@ def _draw_hud(
     y = line(f"Phase: {attempt.phase.value}", y, color, 0.5, 1)
     y = line(f"Decision: {attempt.last_decision.value}", y, color, 0.5, 1)
     y = line(f"Reason: {attempt.last_reason}", y, _AMBER, 0.42, 1)
+    y = line(f"Mode: {hud_mode_display_label(attempt.auth_mode)}", y, _WHITE, 0.45, 1)
     y = line(f"Joint: {attempt.joint_summary}", y, _WHITE, 0.45, 1)
     if attempt.phase in (
         E2EPhase.RECENTERING_POST_C1,
@@ -784,6 +786,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
     run_mode = str(getattr(args, "mode", "challenge"))
+    if run_mode == "active":
+        run_mode = "challenge"
     banner = frozen_pad_banner(identity_agg_policy=identity_agg)
     e2e_print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
     e2e_print(f"[INFO] stages={banner['stages']}")
@@ -1839,10 +1843,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mode",
-        choices=["challenge", "passive"],
+        choices=["challenge", "passive", "active"],
         default="challenge",
         help=(
-            "challenge = current behavior (default). passive = no Challenge 1 "
+            "challenge = current behavior (default). active = same as challenge. "
+            "passive = no Challenge 1 "
             "(NOT IMPLEMENTED YET - rejected at startup)"
         ),
     )
