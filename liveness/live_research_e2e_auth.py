@@ -1018,6 +1018,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 if tele is not None
                 else None
             ),
+            enroll_debug=bool(getattr(args, "enroll_debug", False)),
         )
         attempt.log(f"live_enroll {name}: {msg}")
         if ok_enroll:

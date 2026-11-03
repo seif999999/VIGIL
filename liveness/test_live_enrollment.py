@@ -22,17 +22,9 @@ from facenet_identity import (
 )
 from fasnet_liveness import FasNetClass, FasNetResult
 from live_enrollment import (
-    ENROLL_PHRASE_MOVE_CLOSER,
-    ENROLL_PHRASE_ONE_PERSON,
-    ENROLL_PHRASE_START,
     ENROLL_PHRASE_SUCCESS,
-    ENROLL_PHRASE_TRY_AGAIN,
-    ENROLL_PHRASE_TURN_LEFT,
-    LIVE_ENROLL_MIN_INTEROCULAR_PX,
     LIVE_ENROLL_TARGET_COUNT,
-    EnrollGuidePhase,
-    EnrollGuideState,
-    EnrollSpeechController,
+    EnrollSpeechSequencer,
     LiveEnrollmentCapture,
     clear_all_live,
     clear_live_identity,
@@ -340,22 +332,23 @@ class TelemetryHoldTests(unittest.TestCase):
 
 
 class VoiceEnrollTests(unittest.TestCase):
-    def test_speech_rate_limit_and_discard_window(self) -> None:
-        t = {"now": 0.0}
-        spoken: list[str] = []
-
-        def clock() -> float:
-            return t["now"]
+    def test_speech_sequencer_no_overlap(self) -> None:
+        t = [0.0]
+        active_end = [0.0]
 
         def speak(text: str, *, blocking: bool = False) -> None:
-            spoken.append(text)
+            start = t[0]
+            self.assertGreaterEqual(start, active_end[0] - 1e-9)
+            end = start + 0.3
+            active_end[0] = end
+            t[0] = end
 
-        ctrl = EnrollSpeechController(speak_fn=speak, clock=clock)
-        ctrl.say("hello")
-        self.assertTrue(ctrl.should_discard_frames())
-        t["now"] = 1.0
-        ctrl.say("hello")
-        self.assertEqual(spoken.count("hello"), 1)
+        seq = EnrollSpeechSequencer(speak_fn=speak)
+        seq.say("one")
+        seq.say("two")
+        seq.flush()
+        seq.shutdown(flush_first=False)
+        self.assertEqual(seq.spoken, ["one", "two"])
 
     def test_face_too_small_uses_interocular(self) -> None:
         lm_small = np.array(
@@ -367,10 +360,8 @@ class VoiceEnrollTests(unittest.TestCase):
 
     @patch("live_enrollment.LIVE_ENROLL_TARGET_COUNT", 3)
     @patch("live_enrollment.embed_with_scrfd_align")
-    def test_phrase_sequence_and_collect_after_pose(self, mock_embed: MagicMock) -> None:
+    def test_continuous_collect_succeeds(self, mock_embed: MagicMock) -> None:
         frame = np.random.randint(0, 255, (240, 320, 3), dtype=np.uint8)
-        emb = np.random.randn(128).astype(np.float64)
-        emb = (emb / np.linalg.norm(emb) * 8.0).tolist()
 
         def _embed_side_effect(frame_in, lm, onnx_fwd=None, **kwargs):
             e = np.random.randn(128).astype(np.float64)
@@ -379,30 +370,21 @@ class VoiceEnrollTests(unittest.TestCase):
 
         mock_embed.side_effect = _embed_side_effect
         spoken: list[str] = []
-        t = {"now": 0.0}
-
-        def clock() -> float:
-            return t["now"]
+        t = [0.0]
 
         def speak(text: str, *, blocking: bool = False) -> None:
             spoken.append(text)
-            t["now"] += 5.0
-
-        real_init = EnrollGuideState.__init__
-
-        def _init_collect(self, *args: Any, **kwargs: Any) -> None:
-            real_init(self, *args, **kwargs)
-            self.phase = EnrollGuidePhase.COLLECT
+            t[0] += 0.2
 
         cap = MagicMock()
-        frame_var = np.random.randint(0, 255, (240, 320, 3), dtype=np.uint8)
         n_reads = {"n": 0}
 
         def read_side_effect():
             n_reads["n"] += 1
-            if n_reads["n"] > 8:
+            t[0] += 0.05
+            if n_reads["n"] > 12:
                 return False, None
-            return True, np.full_like(frame_var, n_reads["n"], dtype=np.uint8)
+            return True, np.full_like(frame, n_reads["n"], dtype=np.uint8)
 
         cap.read.side_effect = read_side_effect
         detector = MagicMock()
@@ -410,50 +392,23 @@ class VoiceEnrollTests(unittest.TestCase):
         fasnet = MagicMock()
         fasnet.analyze_full_frame.return_value = _real_fas()
         facenet = MagicMock()
-        ended: list[tuple[bool, str]] = []
-        with patch.object(EnrollGuideState, "__init__", _init_collect):
-            with tempfile.TemporaryDirectory() as td:
-                live_path = Path(td) / "live.json"
-                ok, _msg = run_live_enroll_loop(
-                    cap=cap,
-                    window="t",
-                    detector=detector,
-                    fasnet=fasnet,
-                    facenet=facenet,
-                    identity="user_1",
-                    live_path=live_path,
-                    poll_key=lambda _ms: 0,
-                    interrupt_check=lambda: False,
-                    min_interval_s=0.0,
-                    speak_fn=speak,
-                    clock=clock,
-                    on_enroll_end=lambda ok, reason: ended.append((ok, reason)),
-                )
+        with tempfile.TemporaryDirectory() as td:
+            ok, _msg = run_live_enroll_loop(
+                cap=cap,
+                window="t",
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                identity="user_1",
+                live_path=Path(td) / "live.json",
+                poll_key=lambda _ms: 0,
+                interrupt_check=lambda: False,
+                min_interval_s=0.0,
+                speak_fn=speak,
+                clock=lambda: t[0],
+            )
         self.assertTrue(ok)
         self.assertIn(ENROLL_PHRASE_SUCCESS, spoken)
-        self.assertTrue(ended and ended[-1][0])
-
-    def test_multi_face_and_move_closer_phrases(self) -> None:
-        spoken: list[str] = []
-        ctrl = EnrollSpeechController(
-            speak_fn=lambda text, blocking=False: spoken.append(text),
-            clock=time.perf_counter,
-        )
-        ctrl.say(ENROLL_PHRASE_ONE_PERSON)
-        ctrl.say(ENROLL_PHRASE_MOVE_CLOSER)
-        self.assertIn(ENROLL_PHRASE_ONE_PERSON, spoken)
-        self.assertIn(ENROLL_PHRASE_MOVE_CLOSER, spoken)
-
-    def test_guide_intro_speaks_start_and_left(self) -> None:
-        spoken: list[str] = []
-        speech = EnrollSpeechController(
-            speak_fn=lambda text, blocking=False: spoken.append(text),
-            clock=lambda: 100.0,
-        )
-        guide = EnrollGuideState()
-        guide.update_pose(_fake_det(), speech)
-        self.assertIn(ENROLL_PHRASE_START, spoken)
-        self.assertIn(ENROLL_PHRASE_TURN_LEFT, spoken)
 
 
 class EmptyGalleryTests(unittest.TestCase):
