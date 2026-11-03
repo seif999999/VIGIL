@@ -254,10 +254,12 @@ class RunnerIntegrationTests(unittest.TestCase):
         interrupt = InterruptFlag()
         shared = np.zeros((240, 320, 3), dtype=np.uint8)
         reads = {"n": 0}
+        t_start = time.perf_counter()
 
         def read():
             reads["n"] += 1
-            if reads["n"] >= n_reads:
+            # LatestFrameReader pulls in a background thread; allow preview time to send.
+            if reads["n"] >= n_reads and (time.perf_counter() - t_start) >= 0.35:
                 interrupt.set()
             return True, shared
 

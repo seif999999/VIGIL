@@ -121,6 +121,7 @@ from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_ar
 from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel
+from research_e2e_perf import LatestFrameReader, SessionProfiler
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
 from webots_preview_sender import DEFAULT_PREVIEW_PORT, WebotsPreviewSender
@@ -211,11 +212,12 @@ class AttemptState:
     _prev_facenet_norm: float | None = None
     _prev_facenet_frame_seq: int | None = None
 
-    def log(self, msg: str) -> None:
+    def log(self, msg: str, *, console: bool = True) -> None:
         line = f"{utc_now_iso()}  {msg}"
         self.event_log.append(line)
         # Windows cp1252 / Tee-Object must not UnicodeEncodeError mid-session.
-        e2e_print(f"[E2E] {line}")
+        if console:
+            e2e_print(f"[E2E] {line}")
 
 
 def _crop_face(frame_bgr: np.ndarray, face: Any) -> np.ndarray | None:
@@ -557,7 +559,8 @@ def _note_facenet_continuity(
             attempt.log(
                 f"FACENET_DUP_EVAL frame=#{frame_seq} prev=#{prev_seq} "
                 f"identical_L2={l2:.4f} identical_norm={emb_norm:.3f} "
-                f"(possible OpenCV/Camo buffer reuse; fresh!=independent content)"
+                f"(possible OpenCV/Camo buffer reuse; fresh!=independent content)",
+                console=False,
             )
         else:
             dl2 = l2 - prev_l2
@@ -982,6 +985,17 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     post_c1_recenter: PostC1RecenterTracker | None = None
 
     cap = _open_camera(args.camera)
+    profiler = SessionProfiler(enabled=bool(getattr(args, "profile", False)))
+    if profiler.enabled:
+        e2e_print("[INFO] Session profiler enabled (--profile); summary at exit")
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    cap = LatestFrameReader(
+        cap,
+        profiler=profiler if profiler.enabled else None,
+    )
     # Best-effort backend label for Camo / MSMF / DSHOW debugging.
     backend_name = type(cap).__name__
     try:
@@ -1215,7 +1229,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                     attempt.final_at_utc = utc_now_iso()
                 continue
 
-            ok, frame = cap.read()
+            with profiler.stage("camera_read"):
+                ok, frame = cap.read()
             if not ok or frame is None or not frame_is_usable(frame):
                 camera_state = "waiting_for_frames"
                 blank = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -1239,7 +1254,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 now = time.perf_counter()
                 if now - last_eval_t >= eval_interval_s:
                     last_eval_t = now
-                    det = detector.detect(frame)
+                    with profiler.stage("scrfd"):
+                        det = detector.detect(frame)
+                    profiler.note_eval_frame()
                     face_count = int(det.face_count)
                     face_decision = det.decision.value
                     live_distance = None
@@ -1289,7 +1306,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                             )
                             yaw_now = float(pose.yaw) if pose is not None else None
                             # Live FasNet for HUD only — not entered into PAD buffer.
-                            fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                            with profiler.stage("fasnet"):
+                                fas = fasnet.analyze_full_frame(frame, f0.bbox)
                             attempt.live_fasnet_class = fas.predicted_class.value
                             attempt.live_fasnet_real = fas.real_score_avg
                             attempt.live_fasnet_spoof = fas.spoof_score_combined
@@ -1372,7 +1390,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                         f0 = det.faces[0]
                         box_xyxy = (int(f0.x1), int(f0.y1), int(f0.x2), int(f0.y2))
                         # FasNet on full frame (native crops) - always for PAD.
-                        fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                        with profiler.stage("fasnet"):
+                            fas = fasnet.analyze_full_frame(frame, f0.bbox)
                         fas_err = fas.error
                         fas_class = fas.predicted_class.value
                         real_avg = fas.real_score_avg
@@ -1396,20 +1415,21 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                         preprocess_mode = str(
                             getattr(args, "facenet_preprocess", "opencv")
                         ).strip().lower()
-                        if preprocess_mode == "scrfd_align":
-                            ev = evaluate_research_facenet_evidence_scrfd(
-                                frame,
-                                _lm,
-                                onnx_fwd=facenet._onnx_fwd,
-                                min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
-                            )
-                        else:
-                            ev = evaluate_research_facenet_evidence(
-                                crop,
-                                facenet=facenet,
-                                opencv_extract_diag_fn=opencv_extract_diag,
-                                min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
-                            )
+                        with profiler.stage("facenet"):
+                            if preprocess_mode == "scrfd_align":
+                                ev = evaluate_research_facenet_evidence_scrfd(
+                                    frame,
+                                    _lm,
+                                    onnx_fwd=facenet._onnx_fwd,
+                                    min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                                )
+                            else:
+                                ev = evaluate_research_facenet_evidence(
+                                    crop,
+                                    facenet=facenet,
+                                    opencv_extract_diag_fn=opencv_extract_diag,
+                                    min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                                )
                         if not ev.usable_for_match:
                             attempt.last_evidence_freshness = f"invalid:{ev.status}"
                             if reason_is_unsupported_pose(ev.reason):
@@ -1699,59 +1719,62 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                         attempt.last_evidence_freshness = "no_face"
 
                     if collecting:
-                        row = eval_from_observation(
-                            face_decision=face_decision,
-                            fasnet_native_class=fas_class,
-                            fasnet_real_score_avg=real_avg,
-                            fasnet_spoof_score_combined=spoof_c,
-                            fasnet_error=fas_err,
-                        )
-                        if (
-                            face_decision == "FACE_OK"
-                            and fas_class == FasNetClass.ERROR.value
-                        ):
-                            row["fasnet_native_class"] = "ERROR"
-                        n_before = pad_buf.n_frames()
-                        win = pad_buf.add(perf_t=now, eval_row=row)
-                        if win is not None:
-                            _apply_pad_route(
-                                attempt,
-                                pad_buf,
-                                win.state,
-                                win.median_real,
-                                win.n_valid,
-                                n_frames=win.n_frames,
+                        with profiler.stage("pad_decision"):
+                            row = eval_from_observation(
+                                face_decision=face_decision,
+                                fasnet_native_class=fas_class,
+                                fasnet_real_score_avg=real_avg,
+                                fasnet_spoof_score_combined=spoof_c,
+                                fasnet_error=fas_err,
                             )
-                        elif n_before == 0 and pad_buf.n_frames() == 1:
-                            # Timer reset: first observation of a new window.
-                            attempt.log(
-                                f"PAD window #{attempt.window_index} started "
-                                f"(post_c1={attempt.post_challenge1})"
-                            )
+                            if (
+                                face_decision == "FACE_OK"
+                                and fas_class == FasNetClass.ERROR.value
+                            ):
+                                row["fasnet_native_class"] = "ERROR"
+                            n_before = pad_buf.n_frames()
+                            win = pad_buf.add(perf_t=now, eval_row=row)
+                            if win is not None:
+                                _apply_pad_route(
+                                    attempt,
+                                    pad_buf,
+                                    win.state,
+                                    win.median_real,
+                                    win.n_valid,
+                                    n_frames=win.n_frames,
+                                )
+                            elif n_before == 0 and pad_buf.n_frames() == 1:
+                                # Timer reset: first observation of a new window.
+                                attempt.log(
+                                    f"PAD window #{attempt.window_index} started "
+                                    f"(post_c1={attempt.post_challenge1})"
+                                )
 
-                display = frame.copy()
-                if box_xyxy is not None:
-                    x1, y1, x2, y2 = box_xyxy
-                    cv2.rectangle(
+                with profiler.stage("hud_imshow"):
+                    display = frame.copy()
+                    if box_xyxy is not None:
+                        x1, y1, x2, y2 = box_xyxy
+                        cv2.rectangle(
+                            display,
+                            (x1, y1),
+                            (x2, y2),
+                            (80, 220, 80) if live_recognized else (80, 80, 240),
+                            2,
+                        )
+                    _draw_hud(
                         display,
-                        (x1, y1),
-                        (x2, y2),
-                        (80, 220, 80) if live_recognized else (80, 80, 240),
-                        2,
+                        attempt=attempt,
+                        pad_buf=pad_buf,
+                        perf_now=time.perf_counter(),
+                        face_decision=face_decision,
+                        face_count=face_count,
+                        live_distance=live_distance,
+                        live_recognized=live_recognized,
+                        camera_state=camera_state,
+                        debug=debug,
                     )
-                _draw_hud(
-                    display,
-                    attempt=attempt,
-                    pad_buf=pad_buf,
-                    perf_now=time.perf_counter(),
-                    face_decision=face_decision,
-                    face_count=face_count,
-                    live_distance=live_distance,
-                    live_recognized=live_recognized,
-                    camera_state=camera_state,
-                    debug=debug,
-                )
-                cv2.imshow(WINDOW, display)
+                    cv2.imshow(WINDOW, display)
+                profiler.note_display_frame()
 
             key = poll_key_code(1)
             if key in QUIT_KEY_CODES:
@@ -1784,6 +1807,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             f"session end phase={attempt.phase.value} "
             f"decision={attempt.last_decision.value} reason={attempt.last_reason}"
         )
+        if profiler.enabled:
+            print(profiler.report(), file=sys.stderr)
     return 0
 
 
@@ -1795,6 +1820,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         )
     )
     p.add_argument("--camera", type=int, default=0)
+    p.add_argument(
+        "--profile",
+        action="store_true",
+        help="Record per-stage timing summary at session end (stderr)",
+    )
     p.add_argument("--enrollment-db", type=Path, default=DEFAULT_ENROLLMENT_PATH)
     p.add_argument(
         "--min-interval-ms",
