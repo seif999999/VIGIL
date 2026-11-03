@@ -25,7 +25,14 @@ from webots_decision_sender import (
     EVENT_CHALLENGE_PROMPT,
     EVENT_CHALLENGE_RESULT,
     EVENT_DECISION,
+    EVENT_ENROLL_END,
+    EVENT_ENROLL_PROGRESS,
+    EVENT_ENROLL_START,
     WebotsDecisionSender,
+)
+
+_ENROLL_EVENTS = frozenset(
+    {EVENT_ENROLL_START, EVENT_ENROLL_PROGRESS, EVENT_ENROLL_END}
 )
 
 _FINAL = {"ACCEPT", "DENY", "CHALLENGE2_UNAVAILABLE"}
@@ -73,7 +80,9 @@ class AttemptTelemetry:
         self._event_hold = False
 
     def _emit(self, event: str, attempt: Any, **fields: Any) -> None:
-        if self._event_hold or self.sender is None:
+        if self._event_hold and event not in _ENROLL_EVENTS:
+            return
+        if self.sender is None:
             return
         try:
             self.sender.emit(
@@ -169,6 +178,37 @@ class AttemptTelemetry:
                 passed=bool(passed),
                 fail_reason=fail_reason,
                 sequence=[_val(d) for d in self.c1_sequence],
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_enroll_start(self, attempt: Any, *, identity: str = "") -> None:
+        try:
+            self._emit(EVENT_ENROLL_START, attempt, identity=str(identity or ""))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_enroll_progress(
+        self, attempt: Any, count: int, target: int, hint: str = ""
+    ) -> None:
+        try:
+            self._emit(
+                EVENT_ENROLL_PROGRESS,
+                attempt,
+                count=int(count),
+                target=int(target),
+                hint=str(hint or ""),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_enroll_end(self, attempt: Any, *, ok: bool, reason: str = "") -> None:
+        try:
+            self._emit(
+                EVENT_ENROLL_END,
+                attempt,
+                ok=bool(ok),
+                reason=str(reason or ""),
             )
         except Exception:  # noqa: BLE001
             pass

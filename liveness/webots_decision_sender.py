@@ -32,12 +32,18 @@ EVENT_DECISION = "decision"
 EVENT_CHALLENGE_PROMPT = "challenge_prompt"
 EVENT_CHALLENGE_RESULT = "challenge_result"
 EVENT_ATTEMPT_END = "attempt_end"
+EVENT_ENROLL_START = "enroll_start"
+EVENT_ENROLL_PROGRESS = "enroll_progress"
+EVENT_ENROLL_END = "enroll_end"
 EVENTS: tuple[str, ...] = (
     EVENT_ATTEMPT_START,
     EVENT_DECISION,
     EVENT_CHALLENGE_PROMPT,
     EVENT_CHALLENGE_RESULT,
     EVENT_ATTEMPT_END,
+    EVENT_ENROLL_START,
+    EVENT_ENROLL_PROGRESS,
+    EVENT_ENROLL_END,
 )
 
 SocketFactory = Callable[[str, int, float], Any]

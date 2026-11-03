@@ -10,18 +10,29 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import cv2
 import numpy as np
 
 from analyze_fasnet_temporal_aggregation import _decide_from_real_mass
-from challenge1_pose import pose_from_landmarks
+from challenge1_pose import (
+    HeadDirection,
+    PoseProxies,
+    PoseThresholds,
+    direction_deltas,
+    direction_progress,
+    pose_from_landmarks,
+)
+from challenge1_tts import speak_instruction
 from facenet_identity import (
     NEAR_DUPLICATE_DISTANCE,
     empty_enrollment_db,
@@ -55,6 +66,38 @@ LIVE_ENROLL_TARGET_COUNT = 15
 LIVE_ENROLL_TIMEOUT_S = 45.0
 LIVE_ENROLL_MIN_EMBED_NORM = RESEARCH_GALLERY_VECTOR_NORM_MIN  # 6.0 — gallery quality floor
 
+# Voice-guided enrollment: face too small when SCRFD interocular distance (px) is below this.
+LIVE_ENROLL_MIN_INTEROCULAR_PX = 40.0
+
+_log = logging.getLogger(__name__)
+
+ENROLL_PHRASE_START = "Enrollment started. Look at the camera."
+ENROLL_PHRASE_TURN_LEFT = "Now turn your head slightly to the left."
+ENROLL_PHRASE_TURN_RIGHT = "Now turn your head slightly to the right."
+ENROLL_PHRASE_CENTER = "Now look straight at the camera again."
+ENROLL_PHRASE_SUCCESS = "Thank you. You are enrolled."
+ENROLL_PHRASE_MOVE_CLOSER = "Please move closer."
+ENROLL_PHRASE_ONE_PERSON = "Only one person, please."
+ENROLL_PHRASE_TRY_AGAIN = "Please try again."
+
+SPEECH_MIN_REPEAT_S = 3.0
+POST_SPEECH_DISCARD_S = 1.0
+POST_MOTION_SETTLE_S = 0.85
+SPEECH_ESTIMATE_S_PER_CHAR = 0.065
+CENTER_YAW_MAX = 0.06
+
+ENROLL_HINT_NONE = ""
+ENROLL_HINT_MOVE_CLOSER = "move_closer"
+ENROLL_HINT_MULTI_FACE = "multi_face"
+
+
+class EnrollGuidePhase(str, Enum):
+    INTRO = "intro"
+    TURN_LEFT = "turn_left"
+    TURN_RIGHT = "turn_right"
+    RECENTER = "recenter"
+    COLLECT = "collect"
+
 
 def live_gallery_enabled(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "live_enroll", False) or getattr(args, "live_gallery", False))
@@ -75,7 +118,12 @@ def add_live_enroll_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--enroll-name",
         default="",
-        help="Identity name for live enroll (else console prompt on E)",
+        help="Identity name for live enroll (else auto user_N)",
+    )
+    parser.add_argument(
+        "--ignore-base-gallery",
+        action="store_true",
+        help="Do not load or write the base --enrollment-db JSON (live enroll only, in-memory merge)",
     )
     parser.add_argument(
         "--live-enrollments-path",
@@ -121,21 +169,27 @@ def merge_enrollment_galleries(
     return merged
 
 
+def next_auto_enroll_name(existing_names: set[str]) -> str:
+    """Next unused user_N across merged gallery names."""
+    n = 1
+    while True:
+        candidate = f"user_{n}"
+        if candidate not in existing_names:
+            return candidate
+        n += 1
+
+
 def resolve_enroll_name(
     enroll_name_arg: str | None,
     existing_names: set[str],
     *,
-    prompt_fn: Callable[[str], str] = input,
+    prompt_fn: Callable[[str], str] | None = None,
 ) -> str | None:
+    """Resolve identity for live enroll. Never blocks on console input."""
+    _ = prompt_fn  # legacy kwarg; console prompts removed
     name = (enroll_name_arg or "").strip()
     if not name:
-        try:
-            name = prompt_fn("Live enroll — enter identity name: ").strip()
-        except EOFError:
-            name = ""
-    if not name:
-        print("[ABORT] Empty enrollment name.", file=sys.stderr)
-        return None
+        name = next_auto_enroll_name(existing_names)
     if name in existing_names:
         print(
             f"[ABORT] Name {name!r} already exists in the merged gallery.",
@@ -362,29 +416,165 @@ def handle_live_clear_cli(args: argparse.Namespace) -> bool:
     return False
 
 
-def draw_live_enroll_overlay(frame: np.ndarray, cap: LiveEnrollmentCapture) -> None:
-    lines = [
-        f"LIVE ENROLL: {cap.identity}",
-        cap.last_status,
-        f"{cap.count}/{cap.target_count}  timeout={max(0, cap.timeout_s - (time.perf_counter() - cap.t0)):.0f}s",
-    ]
-    if cap.last_reject:
-        lines.append(cap.last_reject)
-    ys = cap.yaw_spread
-    if ys is not None:
-        lines.append(f"yaw_spread={ys:.3f} rad")
-    y = 28
-    for line in lines:
-        cv2.putText(
-            frame,
-            line[:96],
-            (12, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 255, 0) if cap.finish_ok() else (0, 220, 255),
-            2,
+def face_interocular_px(det: Any) -> float | None:
+    if getattr(det, "face_count", 0) != 1:
+        return None
+    faces = getattr(det, "faces", None) or []
+    if not faces:
+        return None
+    lm = getattr(faces[0], "landmarks", None)
+    if lm is None:
+        return None
+    pose = pose_from_landmarks(np.asarray(lm, dtype=np.float64))
+    if pose is None:
+        return None
+    return float(pose.interocular)
+
+
+def face_too_small_for_enroll(det: Any) -> bool:
+    iod = face_interocular_px(det)
+    if iod is None:
+        bbox = getattr((det.faces or [None])[0], "bbox", None) if det.face_count == 1 else None
+        if bbox and len(bbox) >= 4:
+            w = abs(float(bbox[2]) - float(bbox[0]))
+            h = abs(float(bbox[3]) - float(bbox[1]))
+            return min(w, h) < LIVE_ENROLL_MIN_INTEROCULAR_PX * 2.0
+        return False
+    return iod < LIVE_ENROLL_MIN_INTEROCULAR_PX
+
+
+class EnrollSpeechController:
+    """Non-blocking TTS with discard windows and phrase rate limiting."""
+
+    def __init__(
+        self,
+        *,
+        speak_fn: Callable[..., None] = speak_instruction,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._speak_fn = speak_fn
+        self._clock = clock
+        self._last_phrase_at: dict[str, float] = {}
+        self.discard_until = 0.0
+        self.phrases_spoken: list[str] = []
+
+    def say(self, phrase: str) -> None:
+        now = self._clock()
+        last = self._last_phrase_at.get(phrase)
+        if last is not None and now - last < SPEECH_MIN_REPEAT_S:
+            return
+        self._last_phrase_at[phrase] = now
+        est = 0.35 + len(phrase) * SPEECH_ESTIMATE_S_PER_CHAR
+        self.discard_until = max(
+            self.discard_until, now + est + POST_SPEECH_DISCARD_S
         )
-        y += 26
+        self.phrases_spoken.append(phrase)
+        try:
+            self._speak_fn(phrase, blocking=False)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("enrollment TTS failed (%s): %s", phrase, exc)
+
+    def should_discard_frames(self) -> bool:
+        return self._clock() < self.discard_until
+
+    def extend_discard(self, seconds: float) -> None:
+        self.discard_until = max(
+            self.discard_until, self._clock() + max(0.0, seconds)
+        )
+
+
+@dataclass
+class EnrollGuideState:
+    phase: EnrollGuidePhase = EnrollGuidePhase.INTRO
+    thresholds: PoseThresholds = field(default_factory=PoseThresholds)
+    baseline: PoseProxies | None = None
+    hint: str = ENROLL_HINT_NONE
+    left_done: bool = False
+    right_done: bool = False
+    recenter_done: bool = False
+
+    def advance_after_phrase(self, speech: EnrollSpeechController) -> None:
+        if self.phase == EnrollGuidePhase.INTRO:
+            speech.say(ENROLL_PHRASE_START)
+            self.phase = EnrollGuidePhase.TURN_LEFT
+            speech.say(ENROLL_PHRASE_TURN_LEFT)
+        elif self.phase == EnrollGuidePhase.TURN_LEFT and self.left_done:
+            self.phase = EnrollGuidePhase.TURN_RIGHT
+            speech.say(ENROLL_PHRASE_TURN_RIGHT)
+        elif self.phase == EnrollGuidePhase.TURN_RIGHT and self.right_done:
+            self.phase = EnrollGuidePhase.RECENTER
+            speech.say(ENROLL_PHRASE_CENTER)
+        elif self.phase == EnrollGuidePhase.RECENTER and self.recenter_done:
+            self.phase = EnrollGuidePhase.COLLECT
+
+    def update_pose(
+        self,
+        det: Any,
+        speech: EnrollSpeechController,
+    ) -> None:
+        if det.face_count != 1 or det.decision.value != "FACE_OK":
+            return
+        f0 = det.faces[0]
+        lm = getattr(f0, "landmarks", None)
+        if lm is None:
+            return
+        pose = pose_from_landmarks(np.asarray(lm, dtype=np.float64))
+        if pose is None:
+            return
+        if self.baseline is None:
+            self.baseline = pose
+        assert self.baseline is not None
+        d_yaw, d_pitch = direction_deltas(self.baseline, pose)
+        if self.phase == EnrollGuidePhase.TURN_LEFT:
+            _prog, reached, _wrong = direction_progress(
+                HeadDirection.LOOK_LEFT, d_yaw, d_pitch, self.thresholds
+            )
+            if reached and not self.left_done:
+                self.left_done = True
+                speech.extend_discard(POST_MOTION_SETTLE_S)
+                self.advance_after_phrase(speech)
+        elif self.phase == EnrollGuidePhase.TURN_RIGHT:
+            _prog, reached, _wrong = direction_progress(
+                HeadDirection.LOOK_RIGHT, d_yaw, d_pitch, self.thresholds
+            )
+            if reached and not self.right_done:
+                self.right_done = True
+                speech.extend_discard(POST_MOTION_SETTLE_S)
+                self.advance_after_phrase(speech)
+        elif self.phase == EnrollGuidePhase.RECENTER:
+            if abs(d_yaw) <= CENTER_YAW_MAX and abs(d_pitch) <= self.thresholds.pitch_delta * 0.35:
+                if not self.recenter_done:
+                    self.recenter_done = True
+                    speech.extend_discard(POST_MOTION_SETTLE_S)
+                    self.advance_after_phrase(speech)
+        elif self.phase == EnrollGuidePhase.INTRO:
+            if abs(d_yaw) <= CENTER_YAW_MAX:
+                self.advance_after_phrase(speech)
+
+
+def draw_live_enroll_overlay(frame: np.ndarray, cap: LiveEnrollmentCapture) -> None:
+    line = f"ENROLLING {cap.count}/{cap.target_count}"
+    cv2.putText(
+        frame,
+        line,
+        (12, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (0, 255, 0) if cap.finish_ok() else (0, 220, 255),
+        2,
+    )
+
+
+def _enroll_failure_spoken_reason(session: LiveEnrollmentCapture, det: Any) -> str:
+    if det.face_count == 0 or det.decision.value in ("NO_FACE", "FACE_TOO_SMALL"):
+        return "No live face detected."
+    if det.face_count > 1:
+        return "Multiple faces detected."
+    if session.last_reject and "pad" in session.last_reject:
+        return "Lighting or liveness check failed."
+    if session.timed_out:
+        return "Enrollment timed out."
+    return "Enrollment could not finish."
 
 
 def run_live_enroll_loop(
@@ -401,26 +591,55 @@ def run_live_enroll_loop(
     min_interval_s: float,
     on_hold_telemetry: Callable[[], None] | None = None,
     on_release_telemetry: Callable[[], None] | None = None,
+    on_enroll_start: Callable[[], None] | None = None,
+    on_enroll_progress: Callable[[int, int, str], None] | None = None,
+    on_enroll_end: Callable[[bool, str], None] | None = None,
+    speak_fn: Callable[..., None] = speak_instruction,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> tuple[bool, str]:
     """
-    Blocking capture loop in the runner window. No auth decisions / Webots ACCEPT.
+    Voice-guided blocking capture loop. No auth decisions / Webots ACCEPT.
     Returns (success, message).
     """
     if on_hold_telemetry is not None:
         on_hold_telemetry()
+    speech = EnrollSpeechController(speak_fn=speak_fn, clock=clock)
+    guide = EnrollGuideState()
+    last_det: Any = SimpleNamespace(face_count=0, decision=SimpleNamespace(value="NO_FACE"), faces=[])
     try:
-        session = LiveEnrollmentCapture(identity=identity)
+        if on_enroll_start is not None:
+            on_enroll_start()
+        session = LiveEnrollmentCapture(
+            identity=identity, target_count=LIVE_ENROLL_TARGET_COUNT
+        )
         last_eval = 0.0
+        last_progress_emit = -1
+        guide_started = False
         while not interrupt_check():
             ok, frame = cap.read()
             if not ok or frame is None:
                 time.sleep(0.02)
                 continue
             display = frame.copy()
-            now = time.perf_counter()
+            now = clock()
             if now - last_eval >= max(0.0, min_interval_s):
                 last_eval = now
                 det = detector.detect(frame)
+                last_det = det
+                guide.hint = ENROLL_HINT_NONE
+                if det.face_count > 1:
+                    guide.hint = ENROLL_HINT_MULTI_FACE
+                    speech.say(ENROLL_PHRASE_ONE_PERSON)
+                elif det.face_count == 1 and face_too_small_for_enroll(det):
+                    guide.hint = ENROLL_HINT_MOVE_CLOSER
+                    speech.say(ENROLL_PHRASE_MOVE_CLOSER)
+                if not guide_started and det.face_count == 1:
+                    guide_started = True
+                    guide.update_pose(det, speech)
+                elif guide_started:
+                    guide.update_pose(det, speech)
+                collecting = guide.phase == EnrollGuidePhase.COLLECT
+                discard = speech.should_discard_frames() or not collecting
                 if det.face_count == 1 and det.decision.value == "FACE_OK":
                     f0 = det.faces[0]
                     fas = fasnet.analyze_full_frame(frame, f0.bbox)
@@ -433,35 +652,51 @@ def run_live_enroll_loop(
                         facial_area_xywh=None,
                         error="no_face",
                     )
-                session.try_add_frame(
-                    frame,
-                    det=det,
-                    fas=fas,
-                    onnx_fwd=facenet._onnx_fwd,
-                )
+                if collecting and not discard:
+                    session.try_add_frame(
+                        frame,
+                        det=det,
+                        fas=fas,
+                        onnx_fwd=facenet._onnx_fwd,
+                    )
+                if on_enroll_progress is not None and (
+                    session.count != last_progress_emit
+                    or guide.hint != ENROLL_HINT_NONE
+                ):
+                    last_progress_emit = session.count
+                    on_enroll_progress(
+                        session.count, session.target_count, guide.hint
+                    )
             if session.finish_ok():
                 break
             if session.timed_out:
+                reason = _enroll_failure_spoken_reason(session, last_det)
+                speech.say(reason)
+                speech.say(ENROLL_PHRASE_TRY_AGAIN)
                 draw_live_enroll_overlay(display, session)
                 cv2.imshow(window, display)
                 poll_key(1)
-                return (
-                    False,
-                    f"timeout: only {session.count}/{session.target_count} valid embeddings",
-                )
+                if on_enroll_end is not None:
+                    on_enroll_end(False, reason)
+                return False, f"timeout: only {session.count}/{session.target_count} valid embeddings"
             draw_live_enroll_overlay(display, session)
             cv2.imshow(window, display)
             key = poll_key(1) & 0xFF
             if key == 27:
+                if on_enroll_end is not None:
+                    on_enroll_end(False, "aborted")
                 return False, "aborted (ESC)"
         if not session.finish_ok():
+            reason = _enroll_failure_spoken_reason(session, last_det)
+            speech.say(reason)
+            speech.say(ENROLL_PHRASE_TRY_AGAIN)
+            if on_enroll_end is not None:
+                on_enroll_end(False, reason)
             return (
                 False,
                 f"incomplete: {session.count}/{session.target_count} embeddings",
             )
-        save_live_identity_embeddings(
-            identity, session.embeddings, path=live_path
-        )
+        save_live_identity_embeddings(identity, session.embeddings, path=live_path)
         ns = session.norm_summary()
         append_enrollment_log(
             identity=identity,
@@ -469,6 +704,7 @@ def run_live_enroll_loop(
             norm_summary=ns,
             yaw_spread=session.yaw_spread,
         )
+        speech.say(ENROLL_PHRASE_SUCCESS)
         spread_s = (
             f"{session.yaw_spread:.3f} rad" if session.yaw_spread is not None else "n/a"
         )
@@ -477,6 +713,8 @@ def run_live_enroll_loop(
             f"norm_min={ns['min']:.3f} norm_mean={ns['mean']:.3f} "
             f"yaw_spread={spread_s} -> {live_path}"
         )
+        if on_enroll_end is not None:
+            on_enroll_end(True, "saved")
         return True, "saved"
     finally:
         if on_release_telemetry is not None:

@@ -35,6 +35,7 @@ from facenet_identity import (
     MATCH_THRESHOLD_STATUS,
     FaceNetIdentity,
     build_enrollment_index,
+    empty_enrollment_db,
     identity_embedding_count,
     load_enrollments,
     match_identity,
@@ -822,10 +823,20 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         )
 
     enroll_path = Path(args.enrollment_db)
-    db = load_enrollments(enroll_path)
+    ignore_base = bool(getattr(args, "ignore_base_gallery", False))
+    if ignore_base:
+        e2e_print(
+            "[WARN] --ignore-base-gallery: base enrollment JSON is not loaded or "
+            "modified; only live enrollments (--live-enrollments-path) are used "
+            "in memory."
+        )
     live_path = Path(
         getattr(args, "live_enrollments_path", None) or DEFAULT_LIVE_ENROLLMENTS_PATH
     )
+    if ignore_base:
+        db = empty_enrollment_db()
+    else:
+        db = load_enrollments(enroll_path)
     if live_gallery_enabled(args):
         live_db = load_live_enrollments(live_path)
         db = merge_enrollment_galleries(db, live_db)
@@ -841,13 +852,19 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     identities = db.get("identities") or {}
     n_ids = len(identities)
     n_emb = sum(identity_embedding_count(db, i) for i in identities)
-    if n_emb <= 0:
+    if n_emb <= 0 and not ignore_base:
         print(f"[FAIL] No enrollments in {enroll_path}", file=sys.stderr)
         return 2
+    if n_emb <= 0 and ignore_base:
+        e2e_print(
+            "[INFO] Empty in-memory gallery (--ignore-base-gallery); "
+            "identities will be UNKNOWN until live enroll."
+        )
     print(
         f"[INFO] Enrollment gallery path={enroll_path} "
         f"identities={n_ids} embeddings={n_emb} "
         f"ids={list(identities.keys())}"
+        + (" ignore_base=1" if ignore_base else "")
     )
 
     detector = create_scrfd_detector()
@@ -861,9 +878,13 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     )
     print("[INFO] Warming FasNet + FaceNet...")
     pipeline.warm_up()
-    if live_gallery_enabled(args):
-        base_db = load_enrollments(enroll_path)
-        live_db = load_live_enrollments(live_path)
+    if ignore_base or live_gallery_enabled(args):
+        base_db = empty_enrollment_db() if ignore_base else load_enrollments(enroll_path)
+        live_db = (
+            load_live_enrollments(live_path)
+            if live_gallery_enabled(args)
+            else empty_enrollment_db()
+        )
         merged = merge_enrollment_galleries(base_db, live_db)
         pipeline._enrollments = merged
         pipeline._enrollment_index = build_enrollment_index(merged)
@@ -982,10 +1003,29 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             on_release_telemetry=(
                 (lambda: tele.release_events()) if tele is not None else None
             ),
+            on_enroll_start=(
+                (lambda: tele.on_enroll_start(attempt, identity=name))
+                if tele is not None
+                else None
+            ),
+            on_enroll_progress=(
+                (lambda c, t, h: tele.on_enroll_progress(attempt, c, t, h))
+                if tele is not None
+                else None
+            ),
+            on_enroll_end=(
+                (lambda ok, reason: tele.on_enroll_end(attempt, ok=ok, reason=reason))
+                if tele is not None
+                else None
+            ),
         )
         attempt.log(f"live_enroll {name}: {msg}")
         if ok_enroll:
-            base_db = load_enrollments(enroll_path)
+            base_db = (
+                empty_enrollment_db()
+                if ignore_base
+                else load_enrollments(enroll_path)
+            )
             live_db = load_live_enrollments(live_path)
             merged = merge_enrollment_galleries(base_db, live_db)
             pipeline._enrollments = merged
@@ -996,6 +1036,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             )
         else:
             e2e_print(f"[FAIL] Live enroll: {msg}")
+        _reset_attempt(attempt, pad_buf)
 
     try:
         while not interrupt.is_set:
