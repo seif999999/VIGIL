@@ -20,6 +20,9 @@ KNOWN_EVENTS = (
     "challenge_prompt",
     "challenge_result",
     "attempt_end",
+    "enroll_start",
+    "enroll_progress",
+    "enroll_end",
 )
 
 RETRY_DISPLAY_S = 2.5  # "TRY AGAIN" shows this long, then back to "Checking..."
@@ -31,6 +34,8 @@ COL_CHALLENGE = (1.00, 0.55, 0.00)  # orange
 COL_RETRY = (1.00, 0.85, 0.00)  # yellow
 COL_ACCEPT = (0.10, 0.75, 0.20)  # green
 COL_DENY = (0.85, 0.10, 0.10)  # red
+COL_ENROLLING = (0.55, 0.28, 0.72)  # purple (enrollment only)
+COL_ENROLLED = (0.28, 0.62, 0.55)  # teal (enrollment success)
 
 WHITE = (1.0, 1.0, 1.0)
 DARK = (0.1, 0.1, 0.1)
@@ -114,7 +119,7 @@ class Segment:
 
 @dataclass(frozen=True)
 class RobotState:
-    kind: str  # idle|checking|challenge|retry|accept|deny
+    kind: str  # idle|checking|challenge|retry|accept|deny|enrolling|enrolled|enroll_retry
     body_rgb: tuple[float, float, float]
     bg_rgb: tuple[float, float, float]
     fg_rgb: tuple[float, float, float]
@@ -227,11 +232,38 @@ def reduce(state: RobotState, event: dict[str, Any], now: float) -> RobotState:
     if name == "attempt_end":
         # Final screens persist until the next attempt_start. Only an abandoned
         # attempt (no final decision shown) returns to idle.
-        if state.kind in ("accept", "deny"):
+        if state.kind in ("accept", "deny", "enrolled"):
             return state
         if str(event.get("final_decision", "")).upper() == "INCOMPLETE":
             return idle_state(now)
         return state
+
+    if name == "enroll_start":
+        return _simple(
+            "enrolling", COL_ENROLLING, "ENROLLING", since=now, attempt_id=aid
+        )
+
+    if name == "enroll_progress":
+        try:
+            count = int(event.get("count", 0))
+            target = int(event.get("target", 0))
+        except (TypeError, ValueError):
+            count, target = 0, 0
+        label = "ENROLLING"
+        if target > 0:
+            label = f"ENROLLING {count}/{target}"
+        return _simple(
+            "enrolling", COL_ENROLLING, label, since=now, attempt_id=aid
+        )
+
+    if name == "enroll_end":
+        if bool(event.get("ok", False)):
+            return _simple(
+                "enrolled", COL_ENROLLED, "ENROLLED", since=now, attempt_id=aid
+            )
+        return _simple(
+            "enroll_retry", COL_ENROLLING, "TRY AGAIN", since=now, attempt_id=aid
+        )
 
     return state
 

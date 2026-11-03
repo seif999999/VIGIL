@@ -212,6 +212,33 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(kinds, ["checking", "challenge", "challenge", "challenge", "checking", "accept", "accept"])
 
 
+class EnrollEventTests(unittest.TestCase):
+    def test_enroll_flow_success(self) -> None:
+        s = reduce(idle_state(), ev("enroll_start", identity="user_1"), 1.0)
+        self.assertEqual(s.kind, "enrolling")
+        self.assertEqual(text(s), "ENROLLING")
+        s = reduce(s, ev("enroll_progress", count=7, target=15), 2.0)
+        self.assertEqual(text(s), "ENROLLING 7/15")
+        s = reduce(s, ev("enroll_end", ok=True), 3.0)
+        self.assertEqual(s.kind, "enrolled")
+        self.assertEqual(text(s), "ENROLLED")
+        s = reduce(s, ev("attempt_start"), 4.0)
+        self.assertEqual(s.kind, "checking")
+
+    def test_enroll_flow_failure(self) -> None:
+        s = reduce(idle_state(), ev("enroll_start"), 0.0)
+        s = reduce(s, ev("enroll_end", ok=False, reason="timeout"), 1.0)
+        self.assertEqual(s.kind, "enroll_retry")
+        self.assertEqual(text(s), "TRY AGAIN")
+        s = reduce(s, ev("attempt_start"), 2.0)
+        self.assertEqual(s.kind, "checking")
+
+    def test_enroll_events_parse(self) -> None:
+        for name in ("enroll_start", "enroll_progress", "enroll_end"):
+            r = parse_line(json.dumps({"event": name, "count": 1, "target": 15}))
+            self.assertTrue(r.ok, name)
+
+
 class RealSenderCompatibilityTests(unittest.TestCase):
     """Events produced by the real liveness sender parse and drive the machine."""
 
