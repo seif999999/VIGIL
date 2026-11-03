@@ -974,7 +974,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             identity=name,
             live_path=live_path,
             poll_key=poll_key_code,
-            interrupt_check=interrupt.is_set,
+            interrupt_check=lambda: interrupt.is_set,
             min_interval_s=eval_interval_s,
             on_hold_telemetry=(
                 (lambda: tele.hold_events()) if tele is not None else None

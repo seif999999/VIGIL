@@ -20,8 +20,10 @@ from live_enrollment import (
     frame_pad_state_real,
     merge_enrollment_galleries,
     resolve_enroll_name,
+    run_live_enroll_loop,
     save_live_identity_embeddings,
 )
+from live_runtime import InterruptFlag
 
 
 def _fake_det(*, face_count: int = 1, decision: str = "FACE_OK"):
@@ -234,6 +236,59 @@ class MergeClearTests(unittest.TestCase):
             resolve_enroll_name("Seif", {"Seif"}, prompt_fn=lambda _: "ignored")
         )
         self.assertIsNone(resolve_enroll_name("", set(), prompt_fn=lambda _: ""))
+
+
+class RunnerInterruptCheckTests(unittest.TestCase):
+    """Same interrupt_check contract as live_research_e2e_auth._try_live_enroll_key."""
+
+    def test_bool_interrupt_check_raises_type_error(self) -> None:
+        interrupt = InterruptFlag()
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        cap = MagicMock()
+        cap.read.return_value = (True, frame)
+        detector = MagicMock()
+        detector.detect.return_value = _fake_det(face_count=0, decision="NO_FACE")
+        fasnet = MagicMock()
+        facenet = MagicMock()
+        with self.assertRaises(TypeError):
+            run_live_enroll_loop(
+                cap=cap,
+                window="test",
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                identity="user_1",
+                live_path=Path("unused.json"),
+                poll_key=lambda _ms: 27,
+                interrupt_check=interrupt.is_set,
+                min_interval_s=0.0,
+            )
+
+    def test_runner_style_lambda_exits_cleanly(self) -> None:
+        interrupt = InterruptFlag()
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        cap = MagicMock()
+        cap.read.return_value = (True, frame)
+        detector = MagicMock()
+        detector.detect.return_value = _fake_det(face_count=0, decision="NO_FACE")
+        fasnet = MagicMock()
+        facenet = MagicMock()
+        with tempfile.TemporaryDirectory() as td:
+            live_path = Path(td) / "live.json"
+            ok, msg = run_live_enroll_loop(
+                cap=cap,
+                window="test",
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                identity="user_1",
+                live_path=live_path,
+                poll_key=lambda _ms: 27,
+                interrupt_check=lambda: interrupt.is_set,
+                min_interval_s=0.0,
+            )
+        self.assertFalse(ok)
+        self.assertIn("aborted", msg)
 
 
 class TelemetryHoldTests(unittest.TestCase):
