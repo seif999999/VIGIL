@@ -120,6 +120,7 @@ from research_facenet_diag import (
 from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
 from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
+from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
 from webots_preview_sender import DEFAULT_PREVIEW_PORT, WebotsPreviewSender
@@ -278,8 +279,40 @@ def _draw_hud(
     camera_state: str,
     debug: bool,
 ) -> None:
-    """Detailed left panel styled after live_friend_auth.draw_auth."""
+    """Left panel: compact by default; full research panel when debug=True (D key)."""
     h, w = frame.shape[:2]
+    elapsed_win = pad_buf.elapsed_s(perf_now)
+    remain = max(0.0, FROZEN_PAD_WINDOW_S - elapsed_win)
+    idn = attempt.identity
+    if not debug:
+        model = build_simple_hud_model(
+            phase=attempt.phase,
+            last_reason=attempt.last_reason,
+            auth_mode=attempt.auth_mode,
+            pad_remain_s=remain,
+            live_fasnet_real=attempt.live_fasnet_real,
+            live_distance=live_distance,
+            live_recognized=live_recognized,
+            identity_name=(
+                idn.best_identity if idn and idn.best_identity else None
+            ),
+            face_decision=face_decision,
+            face_count=face_count,
+            pad_state=attempt.pad_state,
+            challenge1_note=attempt.challenge1_note,
+        )
+        draw_simple_hud_panel(frame, model)
+        cam_color = _GREEN if camera_state == "frames_ok" else _AMBER
+        _put(
+            frame,
+            f"Camera: {camera_state.upper()}",
+            (max(320, w - 220), 28),
+            cam_color,
+            0.55,
+            2,
+        )
+        return
+
     panel_w = min(460, max(320, w // 3))
     x0, y0 = 8, 8
     x1 = x0 + panel_w
@@ -294,8 +327,6 @@ def _draw_hud(
     def section(title: str, y: int) -> int:
         return line(title, y + 4, _WHITE, 0.5, 1)
 
-    elapsed_win = pad_buf.elapsed_s(perf_now)
-    remain = max(0.0, FROZEN_PAD_WINDOW_S - elapsed_win)
     frac = (
         min(1.0, elapsed_win / FROZEN_PAD_WINDOW_S)
         if attempt.phase
