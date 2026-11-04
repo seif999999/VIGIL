@@ -12,6 +12,7 @@ from research_e2e_pad import FROZEN_PAD_WINDOW_S
 
 # Must match live_enrollment.LIVE_ENROLL_TIMEOUT_S (display only).
 HUD_ENROLL_TOTAL_S = 45.0
+HUD_EMPTY_GALLERY_HINT = "No enrolled users. Press E to enroll."
 
 # BGR colors aligned with Webots robot states (event_parser body colours).
 HUD_CHECKING = (191, 115, 38)
@@ -232,6 +233,7 @@ def build_simple_hud_model(
     enroll_count: int | None = None,
     enroll_target: int | None = None,
     enroll_elapsed_s: float | None = None,
+    gallery_empty: bool = False,
 ) -> SimpleHudModel:
     if enroll_count is not None and enroll_target is not None:
         status = f"ENROLLING {enroll_count}/{enroll_target}"
@@ -260,7 +262,9 @@ def build_simple_hud_model(
     )
     known_l = hud_known_person_label(identity_state=id_st, matched_name=id_name)
 
-    if phase in (E2EPhase.AWAITING_CHALLENGE1, E2EPhase.CHALLENGE1_RUNNING):
+    if gallery_empty and enroll_count is None:
+        reason = HUD_EMPTY_GALLERY_HINT
+    elif phase in (E2EPhase.AWAITING_CHALLENGE1, E2EPhase.CHALLENGE1_RUNNING):
         reason = challenge1_note or "Follow the spoken direction"
     else:
         reason = plain_language_reason(

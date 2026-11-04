@@ -103,13 +103,12 @@ def add_live_enroll_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--live-enroll",
         action="store_true",
-        help="Press E in the camera window to enroll a new identity (default: off)",
+        help="Deprecated in research E2E (E is always available); ignored there",
     )
     parser.add_argument(
         "--live-gallery",
         action="store_true",
-        help="Merge data/identity_calibration/enrollments_live.json into the "
-        "in-memory gallery at startup (no E key unless --live-enroll)",
+        help="Deprecated: live enrollments file is always loaded at startup",
     )
     parser.add_argument(
         "--enroll-name",
@@ -119,7 +118,7 @@ def add_live_enroll_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ignore-base-gallery",
         action="store_true",
-        help="Do not load or write the base --enrollment-db JSON (live enroll only, in-memory merge)",
+        help="Deprecated: research E2E uses only the live enrollments JSON",
     )
     parser.add_argument(
         "--live-enrollments-path",

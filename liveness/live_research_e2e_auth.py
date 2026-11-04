@@ -36,9 +36,7 @@ from facenet_identity import (
     MATCH_THRESHOLD_STATUS,
     FaceNetIdentity,
     build_enrollment_index,
-    empty_enrollment_db,
     identity_embedding_count,
-    load_enrollments,
     match_identity,
 )
 from fasnet_decision_policy import active_research_policy
@@ -137,14 +135,42 @@ from live_enrollment import (
     DEFAULT_LIVE_ENROLLMENTS_PATH,
     add_live_enroll_cli_args,
     handle_live_clear_cli,
-    live_gallery_enabled,
     load_live_enrollments,
-    merge_enrollment_galleries,
     resolve_enroll_name,
     run_live_enroll_loop,
 )
 
 WINDOW = "VIGIL Research E2E Auth"
+
+
+def _legacy_gallery_cli_in_argv(argv: list[str]) -> bool:
+    return any(
+        a == "--enrollment-db" or a.startswith("--enrollment-db=") for a in argv
+    )
+
+
+def _warn_deprecated_gallery_flags(
+    *,
+    argv: list[str],
+    legacy_path: Path,
+    live_path: Path,
+) -> None:
+    if _legacy_gallery_cli_in_argv(argv):
+        e2e_print(
+            f"[WARN] --enrollment-db was specified ({legacy_path}); the legacy "
+            f"photo enrollment gallery is not loaded. Gallery is read only from "
+            f"{live_path}."
+        )
+    if "--live-gallery" in argv:
+        e2e_print(
+            "[WARN] --live-gallery is ignored; live enrollments are always loaded "
+            f"from {live_path} at startup."
+        )
+    if "--ignore-base-gallery" in argv:
+        e2e_print(
+            "[WARN] --ignore-base-gallery is ignored; only the live enrollment "
+            f"file at {live_path} is used."
+        )
 
 
 def create_scrfd_detector() -> Any:
@@ -282,6 +308,7 @@ def _draw_hud(
     live_matched_name: str | None,
     camera_state: str,
     debug: bool,
+    gallery_empty: bool = False,
 ) -> None:
     """Left panel: compact by default; full research panel when debug=True (D key)."""
     h, w = frame.shape[:2]
@@ -317,6 +344,7 @@ def _draw_hud(
             face_count=face_count,
             pad_state=running_pad,
             challenge1_note=attempt.challenge1_note,
+            gallery_empty=gallery_empty,
         )
         draw_simple_hud_panel(frame, model)
         cam_color = _GREEN if camera_state == "frames_ok" else _AMBER
@@ -869,55 +897,32 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     )
     if facenet_preprocess == "scrfd_align":
         e2e_print(
-            "[WARN] scrfd_align requires a matching proposed gallery "
-            "(data/identity_calibration/enrollments_proposed_scrfd_align.json) "
-            "via --enrollment-db; legacy enrollments.json embeddings are "
-            "OpenCV-preprocess and will mis-compare"
+            "[INFO] scrfd_align preprocess (default); live enrollments use the same "
+            "SCRFD warp pipeline."
         )
 
-    enroll_path = Path(args.enrollment_db)
-    ignore_base = bool(getattr(args, "ignore_base_gallery", False))
-    if ignore_base:
-        e2e_print(
-            "[WARN] --ignore-base-gallery: base enrollment JSON is not loaded or "
-            "modified; only live enrollments (--live-enrollments-path) are used "
-            "in memory."
-        )
+    legacy_enroll_path = Path(args.enrollment_db)
     live_path = Path(
         getattr(args, "live_enrollments_path", None) or DEFAULT_LIVE_ENROLLMENTS_PATH
     )
-    if ignore_base:
-        db = empty_enrollment_db()
-    else:
-        db = load_enrollments(enroll_path)
-    if live_gallery_enabled(args):
-        live_db = load_live_enrollments(live_path)
-        db = merge_enrollment_galleries(db, live_db)
-        n_live = sum(
-            identity_embedding_count(live_db, i)
-            for i in (live_db.get("identities") or {})
-        )
-        if n_live:
-            e2e_print(
-                f"[INFO] Merged live gallery {live_path} "
-                f"(embeddings={n_live}; in-memory only)"
-            )
+    _warn_deprecated_gallery_flags(
+        argv=sys.argv,
+        legacy_path=legacy_enroll_path,
+        live_path=live_path,
+    )
+    db = load_live_enrollments(live_path)
     identities = db.get("identities") or {}
     n_ids = len(identities)
     n_emb = sum(identity_embedding_count(db, i) for i in identities)
-    if n_emb <= 0 and not ignore_base:
-        print(f"[FAIL] No enrollments in {enroll_path}", file=sys.stderr)
-        return 2
-    if n_emb <= 0 and ignore_base:
+    gallery_empty = n_emb <= 0
+    if gallery_empty:
         e2e_print(
-            "[INFO] Empty in-memory gallery (--ignore-base-gallery); "
-            "identities will be UNKNOWN until live enroll."
+            "[INFO] Empty live gallery; identities UNKNOWN until you press E to enroll."
         )
     print(
-        f"[INFO] Enrollment gallery path={enroll_path} "
+        f"[INFO] Live enrollment gallery path={live_path} "
         f"identities={n_ids} embeddings={n_emb} "
         f"ids={list(identities.keys())}"
-        + (" ignore_base=1" if ignore_base else "")
     )
 
     detector = create_scrfd_detector()
@@ -925,26 +930,15 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     # Final ACCEPT is gated by frozen temporal PAD in this tool, not C1's ACCEPT.
     pipeline = FriendAuthPipeline(
         detector,
-        enrollment_path=enroll_path,
+        enrollment_path=live_path,
         match_threshold=MATCH_THRESHOLD,
         fasnet_policy=active_research_policy(),
     )
     print("[INFO] Warming FasNet + FaceNet...")
     pipeline.warm_up()
-    if getattr(args, "live_enroll", False):
-        prewarm_tts(background=True)
-    if ignore_base or live_gallery_enabled(args):
-        base_db = empty_enrollment_db() if ignore_base else load_enrollments(enroll_path)
-        live_db = (
-            load_live_enrollments(live_path)
-            if live_gallery_enabled(args)
-            else empty_enrollment_db()
-        )
-        merged = merge_enrollment_galleries(base_db, live_db)
-        pipeline._enrollments = merged
-        pipeline._enrollment_index = build_enrollment_index(merged)
-        db = merged
-        identities = db.get("identities") or {}
+    prewarm_tts(background=True)
+    pipeline._enrollments = db
+    pipeline._enrollment_index = build_enrollment_index(db)
     fasnet: FasNetLiveness = pipeline.fasnet
     facenet: FaceNetIdentity = pipeline.facenet
     print(
@@ -1074,10 +1068,13 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     def _on_display_frame() -> None:
         profiler.note_display_frame()
 
+    def _draw_hud_for_display(frame: np.ndarray, **kwargs: Any) -> None:
+        _draw_hud(frame, gallery_empty=gallery_empty, **kwargs)
+
     display_loop = ResearchDisplayLoop(
         cap=cap,
         window=WINDOW,
-        draw_hud_fn=_draw_hud,
+        draw_hud_fn=_draw_hud_for_display,
         poll_key_fn=poll_key_code,
         on_key=_handle_session_key,
         preview_closed_fn=preview_window_closed,
@@ -1097,7 +1094,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     camera_state = "frames_ok"
 
     def _try_live_enroll_key(key: int) -> None:
-        if not getattr(args, "live_enroll", False) or key not in (ord("e"), ord("E")):
+        nonlocal gallery_empty
+        if key not in (ord("e"), ord("E")):
             return
         name = resolve_enroll_name(
             getattr(args, "enroll_name", ""),
@@ -1147,18 +1145,16 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 display_loop.resume()
         attempt.log(f"live_enroll {name}: {msg}")
         if ok_enroll:
-            base_db = (
-                empty_enrollment_db()
-                if ignore_base
-                else load_enrollments(enroll_path)
-            )
             live_db = load_live_enrollments(live_path)
-            merged = merge_enrollment_galleries(base_db, live_db)
-            pipeline._enrollments = merged
-            pipeline._enrollment_index = build_enrollment_index(merged)
+            pipeline._enrollments = live_db
+            pipeline._enrollment_index = build_enrollment_index(live_db)
+            db = live_db
+            identities = db.get("identities") or {}
+            n_emb = sum(identity_embedding_count(db, i) for i in identities)
+            gallery_empty = n_emb <= 0
             e2e_print(
                 f"[INFO] Gallery refreshed after live enroll "
-                f"(identities={len(merged.get('identities') or {})})"
+                f"(identities={len(identities)})"
             )
         else:
             e2e_print(f"[FAIL] Live enroll: {msg}")
@@ -1845,7 +1841,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Record per-stage timing summary at session end (stderr)",
     )
-    p.add_argument("--enrollment-db", type=Path, default=DEFAULT_ENROLLMENT_PATH)
+    p.add_argument("--enrollment-db", type=Path, default=DEFAULT_ENROLLMENT_PATH,
+        help="Deprecated: ignored; gallery is enrollments_live.json only",
+    )
     p.add_argument(
         "--min-interval-ms",
         type=float,
@@ -1969,21 +1967,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--facenet-preprocess",
         choices=["opencv", "scrfd_align"],
-        default="opencv",
+        default="scrfd_align",
         help=(
-            "Research FaceNet preprocess: 'opencv' = legacy SCRFD-crop + "
-            "DeepFace OpenCV redetect; 'scrfd_align' = SCRFD 5-pt warp into "
-            "FaceNet 160 (use with enrollments_proposed_scrfd_align.json)"
+            "Research FaceNet preprocess: 'scrfd_align' (default, matches live enroll) "
+            "or legacy 'opencv' (SCRFD-crop + DeepFace OpenCV redetect)"
         ),
     )
     p.add_argument(
         "--facenet-window-agg",
         choices=[IDENTITY_AGG_MIN, IDENTITY_AGG_MEDIAN],
-        default=IDENTITY_AGG_MIN,
+        default=IDENTITY_AGG_MEDIAN,
         help=(
             "Research FaceNet PAD-window aggregation: "
-            "'min' (default legacy) or experimental 'median' "
-            "(MATCH iff median L2 < 9.0). Does not change gallery or threshold."
+            "'median' (default, matches live enroll) or legacy 'min' "
+            "(MATCH iff min L2 < 9.0). Does not change gallery or threshold."
         ),
     )
     p.add_argument(
