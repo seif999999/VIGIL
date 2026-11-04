@@ -8,6 +8,7 @@ from research_e2e_decision import E2EPhase, IdentityState
 from research_e2e_hud import (
     HUD_ENROLL_TOTAL_S,
     build_hud_time_bar,
+    HUD_EMPTY_GALLERY_HINT,
     build_simple_hud_model,
     hud_known_person_label,
     hud_mode_display_label,
@@ -175,6 +176,26 @@ class HudTimeBarTests(unittest.TestCase):
 
 
 class SimpleHudBuilderTests(unittest.TestCase):
+    def test_empty_gallery_hint(self) -> None:
+        m = build_simple_hud_model(
+            phase=E2EPhase.COLLECTING_PAD,
+            last_reason="starting",
+            auth_mode="challenge",
+            pad_elapsed_s=0.0,
+            pad_remain_s=5.0,
+            live_fasnet_real=None,
+            live_distance=None,
+            live_recognized=None,
+            identity_state=None,
+            matched_name=None,
+            live_matched_name=None,
+            face_decision="NO_FACE",
+            face_count=0,
+            pad_state="—",
+            gallery_empty=True,
+        )
+        self.assertEqual(m.reason_line, HUD_EMPTY_GALLERY_HINT)
+
     def test_enrolling(self) -> None:
         m = build_simple_hud_model(
             phase=E2EPhase.COLLECTING_PAD,

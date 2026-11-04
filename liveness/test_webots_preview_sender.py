@@ -302,7 +302,7 @@ class RunnerIntegrationTests(unittest.TestCase):
         with (
             patch.object(mod, "create_scrfd_detector", return_value=detector),
             patch.object(mod, "FriendAuthPipeline", return_value=pipeline),
-            patch.object(mod, "load_enrollments", return_value=enroll_db),
+            patch.object(mod, "load_live_enrollments", return_value=enroll_db),
             patch.object(mod, "identity_embedding_count", return_value=1),
             patch.object(mod, "_open_camera", return_value=fake_cap),
             patch.object(mod.cv2, "namedWindow"),

@@ -280,7 +280,9 @@ class RunnerInterruptCheckTests(unittest.TestCase):
                 min_interval_s=0.0,
             )
 
-    def test_runner_style_lambda_exits_cleanly(self) -> None:
+    @patch("cv2.namedWindow")
+    @patch("cv2.imshow")
+    def test_runner_style_lambda_exits_cleanly(self, _imshow, _named) -> None:
         interrupt = InterruptFlag()
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
         cap = MagicMock()
@@ -332,6 +334,13 @@ class TelemetryHoldTests(unittest.TestCase):
 
 
 class VoiceEnrollTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patch("cv2.imshow").start()
+        patch("cv2.namedWindow").start()
+
+    def tearDown(self) -> None:
+        patch.stopall()
+
     def test_speech_sequencer_no_overlap(self) -> None:
         t = [0.0]
         active_end = [0.0]

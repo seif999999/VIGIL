@@ -78,6 +78,13 @@ class RecordingSpeak:
 class RunnerPathEnrollTests(unittest.TestCase):
     """Same wiring as live_research_e2e_auth._try_live_enroll_key."""
 
+    def setUp(self) -> None:
+        patch("cv2.imshow").start()
+        patch("cv2.namedWindow").start()
+
+    def tearDown(self) -> None:
+        patch.stopall()
+
     def test_slow_first_tts_anchors_timeline_clock(self) -> None:
         t = [0.0]
         speak_starts: list[float] = []

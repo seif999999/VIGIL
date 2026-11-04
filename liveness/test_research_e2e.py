@@ -875,7 +875,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
         with (
             patch.object(mod, "create_scrfd_detector", return_value=fake_detector),
             patch.object(mod, "FriendAuthPipeline", return_value=pipeline),
-            patch.object(mod, "load_enrollments", return_value=enroll_db),
+            patch.object(mod, "load_live_enrollments", return_value=enroll_db),
             patch.object(mod, "identity_embedding_count", return_value=1),
             patch.object(mod, "_open_camera", return_value=fake_cap),
             patch.object(mod, "run_research_challenge1_interactive", side_effect=fake_c1),
@@ -1004,7 +1004,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
         with (
             patch.object(mod, "create_scrfd_detector", return_value=fake_detector),
             patch.object(mod, "FriendAuthPipeline", return_value=pipeline),
-            patch.object(mod, "load_enrollments", return_value=enroll_db),
+            patch.object(mod, "load_live_enrollments", return_value=enroll_db),
             patch.object(mod, "identity_embedding_count", return_value=1),
             patch.object(mod, "_open_camera", return_value=fake_cap),
             patch.object(mod, "run_research_challenge1_interactive", side_effect=fake_c1),
