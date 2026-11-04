@@ -47,14 +47,25 @@ Legacy comparison path (unchanged): SCRFD → **anti-spoof-mn3** → provisional
    Output: `liveness/data/facenet_onnx/facenet128_deepface_vigil.onnx` (gitignored).  
    FasNet ONNX + FaceNet H5 download into `~/.deepface/weights/` on first use.
 
-## Enroll (local JSON, gitignored)
+## Enroll
+
+**Production / HMAC path** (photo-based JSON, local only):
 
 ```text
 cd liveness
 .venv_auth\Scripts\python enroll_identity.py --identity <name> --camera 0 --count 5
 ```
 
-Enrollment file: `liveness/data/enrollments.json` (euclidean threshold **9.0**, status `UNVALIDATED_FRIEND_THRESHOLD`).
+File: `liveness/data/enrollments.json` (gitignored).
+
+**Research E2E + Webots demo** uses live enroll only — `liveness/data/identity_calibration/enrollments_live.json` (auto-loaded; press **E** in `live_research_e2e_auth.py`). Euclidean threshold **9.0** (`UNVALIDATED_FRIEND_THRESHOLD`).
+
+```text
+cd liveness
+.venv_auth\Scripts\python live_research_e2e_auth.py --camera 0 --webots-host 127.0.0.1 --webots-port 5020 --webots-preview --mode challenge --label REAL
+```
+
+See `webots/DEMO_WEBOTS.md`.
 
 ## LIVE integrated auth (HMAC)
 

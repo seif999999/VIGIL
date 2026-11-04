@@ -36,17 +36,19 @@ plus the Webots/demo flags)
 ```powershell
 cd "C:\Users\smnam\OneDrive\Desktop\VIGIL IMPL\liveness"
 .\.venv_auth\Scripts\python.exe live_research_e2e_auth.py --camera 0 `
-  --facenet-preprocess scrfd_align `
-  --enrollment-db data\identity_calibration\enrollments_proposed_scrfd_align.json `
-  --facenet-window-agg median `
-  --facenet-diag-capture-dir data\facenet_diag_captures `
-  --webots-host 127.0.0.1 --webots-port 5020 --c1-steps 1 --label REAL
+  --webots-host 127.0.0.1 --webots-port 5020 `
+  --webots-preview `
+  --mode challenge `
+  --label REAL
 ```
 
-> **Check the base flags.** I could not find a record of the exact 28 Oct command
-> in the repo; the base flags above are the latest research command in
-> `liveness/RESEARCH_E2E.md`. Replace them with your 28 Oct flags if they differ -
-> only `--webots-host/--webots-port/--c1-steps/--label` are needed for Webots.
+Gallery: `data\identity_calibration\enrollments_live.json` (loaded automatically).
+Press **E** in the runner to enroll (`user_1`, `user_2`, …). No legacy
+`enrollments.json` or `--live-enroll` flag.
+
+> Older docs listed `--facenet-preprocess scrfd_align`, `--facenet-window-agg median`,
+> and `--enrollment-db …proposed_scrfd_align.json`; those are now the defaults and
+> the legacy enrollment file is ignored.
 
 - **Optional webcam preview on the robot display** (OFF by default): add
   `--webots-preview` (port `--webots-preview-port`, default 5021). A ~160x120
@@ -56,7 +58,7 @@ cd "C:\Users\smnam\OneDrive\Desktop\VIGIL IMPL\liveness"
 - Change `--label` per case: `REAL`, `UNENROLLED`, `PRINT`, `MOVING_PRINT`, `SCREEN`
   (ground truth written to every CSV row).
 - `--c1-steps 1` = one head-turn prompt; `2` = ordered LEFT/RIGHT pair.
-- Runner keys: **R** new attempt, **D** debug, **Q/Esc** quit.
+- Runner keys: **E** live enroll, **R** new attempt, **D** debug, **Q/Esc** quit.
 - Per-attempt CSV: `liveness\attempt_logs\attempts_YYYYMMDD.csv` (git-ignored).
 
 **c) No webcam? Test the robot alone**
