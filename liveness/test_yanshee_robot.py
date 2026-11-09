@@ -1,0 +1,357 @@
+"""Yanshee robot camera + voice tests (fake HTTP/MJPEG only)."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+from attempt_telemetry import AttemptTelemetry
+from challenge1_tts import (
+    clear_robot_speech_backend,
+    set_robot_speech_backend,
+    speak_instruction,
+    speak_laptop_only,
+)
+from robot_tts import RobotTtsWorker
+from robot_voice import (
+    RobotVoiceController,
+    deny_phrase,
+    enroll_success_phrase,
+    speech_display_name,
+)
+from session_camera import open_session_camera
+from yanshee_http import YansheeHttpClient
+from yanshee_robot_camera import YansheeRobotCapture
+
+
+class _FakeTtsState:
+    def __init__(self) -> None:
+        self.puts: list[dict[str, Any]] = []
+        self._busy_until: dict[int, float] = {}
+        self._lock = threading.Lock()
+
+    def put(self, payload: dict[str, Any]) -> None:
+        ts = int(payload["timestamp"])
+        with self._lock:
+            self.puts.append(dict(payload))
+            self._busy_until[ts] = time.time() + 0.35
+
+    def status(self, ts: int) -> dict[str, Any]:
+        with self._lock:
+            until = self._busy_until.get(ts)
+            if until is not None and time.time() < until:
+                return {"status": "run", "timestamp": ts}
+            return {"status": "idle", "timestamp": ts}
+
+
+class _FakeRobotState:
+    stream_open = False
+    tts = _FakeTtsState()
+    volume = 55
+
+
+class FakeYansheeHandler(BaseHTTPRequestHandler):
+    server_version = "FakeYanshee/1.0"
+
+    def log_message(self, *_args: Any) -> None:
+        return
+
+    def _read_json(self) -> Any:
+        n = int(self.headers.get("Content-Length", "0"))
+        if n <= 0:
+            return None
+        return json.loads(self.rfile.read(n))
+
+    def do_GET(self) -> None:  # noqa: N802
+        state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
+        if self.path.startswith("/v1/devices/versions"):
+            self._json(200, {"ok": True})
+            return
+        if self.path.startswith("/v1/devices/volume"):
+            self._json(200, {"volume": state.volume})
+            return
+        if self.path.startswith("/v1/voice/tts"):
+            q = self.path.split("timestamp=", 1)
+            ts = int(q[1]) if len(q) == 2 else 0
+            self._json(200, state.tts.status(ts))
+            return
+        self.send_error(404)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
+        body = self._read_json()
+        if self.path.startswith("/v1/voice/tts") and isinstance(body, dict):
+            state.tts.put(body)
+            self._json(200, {"ok": True})
+            return
+        if self.path.startswith("/v1/devices/volume") and isinstance(body, dict):
+            state.volume = int(body.get("volume", state.volume))
+            self._json(200, {"ok": True})
+            return
+        if self.path.startswith("/v1/visions/streams"):
+            self.send_error(405)
+            return
+        self.send_error(404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
+        if self.path.startswith("/v1/visions/streams"):
+            if state.stream_open:
+                self.send_error(409)
+                return
+            state.stream_open = True
+            self._json(200, {"ok": True})
+            return
+        self.send_error(404)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
+        if self.path.startswith("/v1/visions/streams"):
+            state.stream_open = False
+            self._json(200, {"ok": True})
+            return
+        if self.path.startswith("/v1/voice/tts"):
+            self._json(200, {"ok": True})
+            return
+        self.send_error(404)
+
+    def _json(self, code: int, payload: Any) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class FakeMjpegHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_args: Any) -> None:
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self.path.endswith("stream.mjpg"):
+            self.send_error(404)
+            return
+        boundary = b"frame"
+        frame = (
+            b"--" + boundary + b"\r\n"
+            b"Content-Type: image/jpeg\r\n\r\n"
+            b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9\r\n"
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
+        self.send_header("Content-Length", str(len(frame) * 3))
+        self.end_headers()
+        for _ in range(3):
+            self.wfile.write(frame)
+            self.wfile.flush()
+            time.sleep(0.02)
+
+
+class FakeYansheeServers:
+    def __init__(self) -> None:
+        self.state = _FakeRobotState()
+        self.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeYansheeHandler)
+        self.api.state = self.state  # type: ignore[attr-defined]
+        self.mjpeg = ThreadingHTTPServer(("127.0.0.1", 0), FakeMjpegHandler)
+        self._threads: list[threading.Thread] = []
+
+    @property
+    def api_port(self) -> int:
+        return int(self.api.server_address[1])
+
+    @property
+    def mjpeg_port(self) -> int:
+        return int(self.mjpeg.server_address[1])
+
+    def __enter__(self) -> FakeYansheeServers:
+        for srv in (self.api, self.mjpeg):
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self._threads.append(t)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.api.shutdown()
+        self.mjpeg.shutdown()
+
+
+def _patch_robot_hosts(srv: FakeYansheeServers):
+    api_port = srv.api_port
+    mjpeg_port = srv.mjpeg_port
+
+    def fake_base(ip: str) -> str:
+        return f"http://127.0.0.1:{api_port}/v1"
+
+    def fake_mjpeg_urls(_self: YansheeHttpClient) -> list[str]:
+        return [f"http://127.0.0.1:{mjpeg_port}/stream.mjpg"]
+
+    return (
+        patch("yanshee_http.api_base", side_effect=fake_base),
+        patch.object(YansheeHttpClient, "mjpeg_urls", fake_mjpeg_urls),
+    )
+
+
+class RobotTtsSequencingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_robot_speech_backend()
+
+    def tearDown(self) -> None:
+        clear_robot_speech_backend()
+
+    def test_timestamps_strictly_increasing_and_wait_idle(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            laptop: queue.Queue[str] = queue.Queue()
+            with patches[0], patches[1]:
+                worker = RobotTtsWorker(
+                    "127.0.0.1",
+                    laptop_fallback=lambda t, b: laptop.put(t),
+                    allow_laptop_fallback=False,
+                )
+                worker._fmt = "simple"
+                worker._reachable = True
+                srv.state.tts.puts.clear()
+                worker.speak("one", blocking=True)
+                worker.speak("two", blocking=True)
+                worker.shutdown()
+                puts = [p for p in srv.state.tts.puts if p.get("tts") in ("one", "two")]
+                stamps = [int(p["timestamp"]) for p in puts]
+                self.assertEqual(len(stamps), 2)
+                self.assertLess(stamps[0], stamps[1])
+                self.assertEqual(laptop.qsize(), 0)
+
+    def test_timeout_falls_back_to_laptop(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            laptop: list[str] = []
+            with patches[0], patches[1]:
+                worker = RobotTtsWorker(
+                    "127.0.0.1",
+                    laptop_fallback=lambda t, b: laptop.append(t),
+                    allow_laptop_fallback=True,
+                )
+                worker._fmt = "simple"
+                worker._reachable = True
+                worker._client.read_tts_status = lambda ts: {"status": "run", "timestamp": ts}  # type: ignore[method-assign]
+                worker.speak("stuck", blocking=True)
+                worker.shutdown()
+            self.assertEqual(laptop, ["stuck"])
+
+    def test_stale_attempt_phrase_dropped(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                worker = RobotTtsWorker(
+                    "127.0.0.1",
+                    laptop_fallback=lambda *_: None,
+                    allow_laptop_fallback=False,
+                )
+                worker._fmt = "simple"
+                worker._reachable = True
+                worker.set_attempt_id("a1")
+                worker.speak("old", blocking=False, attempt_id="a0")
+                worker.set_attempt_id("a2")
+                worker.speak("new", blocking=True, attempt_id="a2")
+                worker.shutdown()
+                texts = [p.get("tts") for p in srv.state.tts.puts]
+                self.assertEqual(texts, ["new"])
+
+
+class RobotVoiceMappingTests(unittest.TestCase):
+    def test_name_conversion(self) -> None:
+        self.assertEqual(speech_display_name("user_1"), "user one")
+        self.assertEqual(enroll_success_phrase("user_3"), "You are registered. Welcome, user three.")
+
+    def test_deny_phrase_minimal_vs_full(self) -> None:
+        self.assertEqual(
+            deny_phrase(detail="minimal", deny_kind="spoof", reason="pad_spoof"),
+            "Access denied.",
+        )
+        self.assertIn(
+            "live face",
+            deny_phrase(detail="full", deny_kind="spoof", reason="pad_spoof"),
+        )
+        self.assertIn(
+            "clearly",
+            deny_phrase(detail="minimal", deny_kind="no_face", reason="no_face"),
+        )
+
+    def test_laptop_muted_when_robot_backend_set(self) -> None:
+        spoken: list[str] = []
+
+        def robot_speak(text: str, blocking: bool = False) -> None:
+            spoken.append(text)
+
+        set_robot_speech_backend(robot_speak, mute_laptop=True)
+        with patch("challenge1_tts._speak_powershell", return_value=True):
+            speak_instruction("hello", blocking=True)
+        self.assertEqual(spoken, ["hello"])
+
+
+class RobotCameraTests(unittest.TestCase):
+    def test_refuse_existing_stream_without_force(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.stream_open = True
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                active, url = client.probe_mjpeg_active()
+                self.assertTrue(active)
+                args = SimpleNamespace(
+                    camera="robot",
+                    robot_ip="127.0.0.1",
+                    robot_resolution="640x480",
+                    robot_force=False,
+                )
+                with self.assertRaises(RuntimeError):
+                    open_session_camera(args)
+
+    def test_force_uses_existing_stream(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.stream_open = True
+            patches = _patch_robot_hosts(srv)
+            frame = np.random.default_rng(2).integers(30, 200, (120, 160, 3), dtype=np.uint8)
+            fake_cap = MagicMock()
+            fake_cap.isOpened.return_value = True
+            fake_cap.read.side_effect = [(True, frame), (True, frame), (True, frame)]
+            with patches[0], patches[1], patch("cv2.VideoCapture", return_value=fake_cap):
+                args = SimpleNamespace(
+                    camera="robot",
+                    robot_ip="127.0.0.1",
+                    robot_resolution="640x480",
+                    robot_force=True,
+                )
+                cap = open_session_camera(args)
+                self.assertIsInstance(cap, YansheeRobotCapture)
+                ok, frm = cap.read()
+                self.assertTrue(ok)
+                cap.release()
+                self.assertTrue(srv.state.stream_open)
+
+
+class RobotTelemetryIntegrationTests(unittest.TestCase):
+    def test_final_decision_spoken_once(self) -> None:
+        voice = MagicMock()
+        tele = AttemptTelemetry(sender=None, logger=None, voice=voice)
+        attempt = SimpleNamespace(attempt_id="x", identity=None)
+        tele.start(attempt)
+        route = SimpleNamespace(decision=SimpleNamespace(value="ACCEPT"), reason="ok")
+        route_final = SimpleNamespace(
+            decision=SimpleNamespace(value="DENY"), reason="pad_spoof"
+        )
+        tele.on_route(attempt, route_final)
+        voice.on_final.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
