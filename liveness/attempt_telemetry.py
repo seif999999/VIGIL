@@ -51,6 +51,7 @@ class AttemptTelemetry:
         label: str = "",
         sender: WebotsDecisionSender | None = None,
         logger: AttemptLogger | None = None,
+        voice: Any | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.mode = mode
@@ -58,6 +59,7 @@ class AttemptTelemetry:
         self.label = label
         self.sender = sender
         self.logger = logger
+        self.voice = voice
         self._clock = clock
         self._reset_counters()
         self.active = False
@@ -108,6 +110,8 @@ class AttemptTelemetry:
                 c1_steps=self.c1_steps,
                 label=self.label,
             )
+            if self.voice is not None:
+                self.voice.on_attempt_start(attempt)
         except Exception:  # noqa: BLE001
             pass
 
@@ -116,6 +120,8 @@ class AttemptTelemetry:
         if self._event_hold:
             return
         if self.active and not self._finished:
+            if self.voice is not None:
+                self.voice.on_attempt_abandon(attempt)
             self._finish(attempt, FINAL_INCOMPLETE, reason)
 
     # -- non-final events ---------------------------------------------------
@@ -124,6 +130,8 @@ class AttemptTelemetry:
         if self._event_hold:
             return
         try:
+            if self.voice is not None:
+                self.voice.on_route(attempt, route)
             self.windows += 1
             decision = _val(route.decision)
             if decision in _FINAL:
@@ -234,6 +242,8 @@ class AttemptTelemetry:
         try:
             self._finished = True
             duration = self._clock() - self._t0
+            if self.voice is not None:
+                self.voice.on_final(attempt, final_decision, reason)
             deny_kind = classify_deny_kind(final_decision, reason)
             ident = getattr(attempt, "identity", None)
             self._emit(

@@ -13,6 +13,23 @@ from typing import Callable
 
 _prewarm_started = False
 _prewarm_lock = threading.Lock()
+_robot_speak: Callable[..., None] | None = None
+_mute_laptop_tts = False
+
+
+def set_robot_speech_backend(
+    speak: Callable[..., None] | None,
+    *,
+    mute_laptop: bool = True,
+) -> None:
+    """Route ``speak_instruction`` through the robot when ``mute_laptop`` is set."""
+    global _robot_speak, _mute_laptop_tts
+    _robot_speak = speak
+    _mute_laptop_tts = bool(mute_laptop) and speak is not None
+
+
+def clear_robot_speech_backend() -> None:
+    set_robot_speech_backend(None, mute_laptop=False)
 
 
 def prewarm_tts(*, background: bool = True) -> None:
@@ -24,7 +41,10 @@ def prewarm_tts(*, background: bool = True) -> None:
         _prewarm_started = True
 
     def _run() -> None:
-        speak_instruction(" ", blocking=True)
+        if _robot_speak is not None and _mute_laptop_tts:
+            _robot_speak(" ", blocking=True)
+        else:
+            speak_laptop_only(" ", blocking=True)
 
     if background:
         threading.Thread(target=_run, name="challenge1-tts-prewarm", daemon=True).start()
@@ -69,8 +89,8 @@ def _speak_pyttsx3(text: str) -> bool:
         return False
 
 
-def speak_instruction(text: str, *, blocking: bool = False) -> None:
-    """Speak text offline. Non-blocking by default so the UI stays responsive."""
+def speak_laptop_only(text: str, *, blocking: bool = False) -> None:
+    """Laptop TTS only (robot fallback path)."""
 
     def _run() -> None:
         if _speak_powershell(text):
@@ -81,6 +101,14 @@ def speak_instruction(text: str, *, blocking: bool = False) -> None:
         _run()
     else:
         threading.Thread(target=_run, name="challenge1-tts", daemon=True).start()
+
+
+def speak_instruction(text: str, *, blocking: bool = False) -> None:
+    """Speak text offline. Non-blocking by default so the UI stays responsive."""
+    if _robot_speak is not None and _mute_laptop_tts:
+        _robot_speak(text, blocking=blocking)
+        return
+    speak_laptop_only(text, blocking=blocking)
 
 
 def make_async_speaker() -> Callable[[str], None]:

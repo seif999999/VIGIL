@@ -35,6 +35,7 @@ class SessionProfiler:
         "preview_send",
         "console_log",
         "tts",
+        "robot_tts",
     )
 
     def __init__(self, enabled: bool = False) -> None:

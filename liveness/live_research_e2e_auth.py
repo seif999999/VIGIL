@@ -41,7 +41,7 @@ from facenet_identity import (
 )
 from fasnet_decision_policy import active_research_policy
 from fasnet_liveness import FasNetClass, FasNetLiveness
-from live_friend_auth import _open_camera
+from session_camera import is_robot_camera, open_session_camera, require_robot_ip
 from live_runtime import (
     InterruptFlag,
     QUIT_KEY_CODES,
@@ -81,7 +81,12 @@ _PANEL = (24, 24, 24)
 _BAR_BG = (60, 60, 60)
 _BAR_FG = (0, 200, 255)
 from challenge1_pose import pose_from_landmarks
-from challenge1_tts import speak_instruction
+from challenge1_tts import (
+    clear_robot_speech_backend,
+    set_robot_speech_backend,
+    speak_instruction,
+    speak_laptop_only,
+)
 from research_e2e_challenge1 import (
     RESEARCH_C1_N_STEPS,
     RESEARCH_C1_STEP_TIMEOUT_MS,
@@ -121,6 +126,9 @@ from research_console import e2e_print
 from research_e2e_display import HudSnapshot, ResearchDisplayLoop
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
 from research_e2e_perf import LatestFrameReader, SessionProfiler
+from robot_tts import RobotTtsWorker
+from robot_voice import RobotVoiceController
+from yanshee_http import YansheeHttpClient
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
 from webots_preview_sender import DEFAULT_PREVIEW_PORT, WebotsPreviewSender
@@ -541,6 +549,11 @@ def _draw_hud(
     _put(frame, f"Camera: {camera_state.upper()}", (max(x1 + 8, w - 220), 28), cam_color, 0.55, 2)
 
 
+def _open_camera(args: argparse.Namespace) -> Any:
+    """Open session camera (webcam index or ``--camera robot``). Tests patch this."""
+    return open_session_camera(args)
+
+
 def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> None:
     tele = attempt.telemetry
     if tele is not None:
@@ -936,6 +949,43 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     )
     print("[INFO] Warming FasNet + FaceNet...")
     pipeline.warm_up()
+    robot_voice: RobotVoiceController | None = None
+    robot_vol_restore: int | None = None
+    robot_http: YansheeHttpClient | None = None
+    profiler = SessionProfiler(enabled=bool(getattr(args, "profile", False)))
+    if profiler.enabled:
+        e2e_print("[INFO] Session profiler enabled (--profile); summary at exit")
+
+    use_robot_voice = bool(getattr(args, "robot_voice", False)) and not args.no_tts
+    if use_robot_voice:
+        ip = require_robot_ip(args, context="--robot-voice")
+        robot_http = YansheeHttpClient(ip)
+
+        def _profiler_cm(name: str) -> Any:
+            return profiler.stage(name)
+
+        def _laptop_fallback(text: str, blocking: bool) -> None:
+            speak_laptop_only(text, blocking=blocking)
+
+        worker = RobotTtsWorker(
+            ip,
+            laptop_fallback=_laptop_fallback,
+            allow_laptop_fallback=not bool(getattr(args, "no_laptop_fallback", False)),
+            profiler_stage=_profiler_cm if profiler.enabled else None,
+        )
+        worker.startup()
+        robot_voice = RobotVoiceController(
+            worker,
+            detail=str(getattr(args, "robot_voice_detail", "minimal")),
+        )
+        vol = getattr(args, "robot_volume", None)
+        if vol is not None:
+            robot_vol_restore = robot_http.get_volume()
+            robot_http.set_volume(int(vol))
+            e2e_print(f"[INFO] Robot volume set to {int(vol)}")
+    elif is_robot_camera(getattr(args, "camera", 0)):
+        require_robot_ip(args, context="--camera robot")
+
     prewarm_tts(background=True)
     pipeline._enrollments = db
     pipeline._enrollment_index = build_enrollment_index(db)
@@ -969,6 +1019,13 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
 
     pad_buf = FrozenPadWindowBuffer()
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    if robot_voice is not None:
+        set_robot_speech_backend(
+            lambda text, blocking=False: robot_voice.user_speak(
+                text, blocking=blocking, attempt_id=attempt.attempt_id,
+            ),
+            mute_laptop=True,
+        )
     log_dir = getattr(args, "attempt_log_dir", None)  # None -> no CSV (tests)
     sender = WebotsDecisionSender(
         getattr(args, "webots_host", None),
@@ -984,6 +1041,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         label=str(getattr(args, "label", "") or ""),
         sender=sender,
         logger=AttemptLogger(log_dir) if log_dir is not None else None,
+        voice=robot_voice,
     )
     attempt.auth_mode = run_mode
     attempt.telemetry = tele
@@ -996,10 +1054,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     capture_once = False
     post_c1_recenter: PostC1RecenterTracker | None = None
 
-    cap = _open_camera(args.camera)
-    profiler = SessionProfiler(enabled=bool(getattr(args, "profile", False)))
-    if profiler.enabled:
-        e2e_print("[INFO] Session profiler enabled (--profile); summary at exit")
+    cap = _open_camera(args)
     try:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     except Exception:  # noqa: BLE001
@@ -1015,7 +1070,12 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         backend_name = f"{backend_name}/api={api}"
     except Exception:  # noqa: BLE001
         pass
-    print(f"[INFO] Camera opened index={args.camera} capture={backend_name}")
+    cam_label = (
+        f"robot ip={getattr(args, 'robot_ip', '')}"
+        if is_robot_camera(getattr(args, "camera", 0))
+        else f"index={args.camera}"
+    )
+    print(f"[INFO] Camera opened {cam_label} capture={backend_name}")
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     preview = None  # optional robot-display preview (off by default)
     if getattr(args, "webots_preview", False):
@@ -1103,8 +1163,19 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         )
         if not name:
             return
+        if robot_voice is not None:
+            robot_voice.set_enroll_identity(name)
         if display_loop is not None:
             display_loop.suspend()
+        enroll_speak = (
+            (
+                lambda text, blocking=True: robot_voice.user_speak(  # type: ignore[union-attr]
+                    text, blocking=blocking, attempt_id=attempt.attempt_id
+                )
+            )
+            if robot_voice is not None
+            else speak_instruction
+        )
         try:
             ok_enroll, msg = run_live_enroll_loop(
             cap=cap,
@@ -1139,6 +1210,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 else None
             ),
             enroll_debug=bool(getattr(args, "enroll_debug", False)),
+            speak_fn=enroll_speak,
             )
         finally:
             if display_loop is not None:
@@ -1825,6 +1897,11 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         )
         if profiler.enabled:
             print(profiler.report(), file=sys.stderr)
+        if robot_voice is not None:
+            robot_voice.shutdown()
+        clear_robot_speech_backend()
+        if robot_http is not None and robot_vol_restore is not None:
+            robot_http.set_volume(robot_vol_restore)
     return 0
 
 
@@ -1835,7 +1912,55 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "9.0 + Challenge 1. Challenge 2 not implemented. Default live auth unchanged."
         )
     )
-    p.add_argument("--camera", type=int, default=0)
+    def _parse_camera(value: str) -> str | int:
+        if str(value).strip().lower() == "robot":
+            return "robot"
+        return int(value)
+
+    p.add_argument(
+        "--camera",
+        type=_parse_camera,
+        default=0,
+        help="Webcam index (default 0) or 'robot' with --robot-ip",
+    )
+    p.add_argument(
+        "--robot-ip",
+        default="",
+        help="Yanshee robot IPv4 (required for --camera robot or --robot-voice)",
+    )
+    p.add_argument(
+        "--robot-resolution",
+        default="640x480",
+        help="MJPEG resolution when opening robot stream (default 640x480)",
+    )
+    p.add_argument(
+        "--robot-force",
+        action="store_true",
+        help="Use an already-open robot MJPEG stream instead of refusing",
+    )
+    p.add_argument(
+        "--robot-voice",
+        action="store_true",
+        help="Speak prompts and decisions on the robot (requires --robot-ip)",
+    )
+    p.add_argument(
+        "--robot-voice-detail",
+        choices=["minimal", "full"],
+        default="minimal",
+        help="DENY phrasing on robot: minimal (default) or full demo reasons",
+    )
+    p.add_argument(
+        "--robot-volume",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Set robot speaker volume 0-100 at session start; restored on exit",
+    )
+    p.add_argument(
+        "--no-laptop-fallback",
+        action="store_true",
+        help="With --robot-voice: do not fall back to laptop TTS on failure",
+    )
     p.add_argument(
         "--profile",
         action="store_true",
