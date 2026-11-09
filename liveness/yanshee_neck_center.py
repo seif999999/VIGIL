@@ -1,8 +1,9 @@
-"""Yanshee NeckLR centering (read-only motion checks; never servos/mode program)."""
+"""Yanshee NeckLR centering (write-only motion; never servos/mode program)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import threading
 import time
@@ -131,13 +132,32 @@ def _head_log(current: int | None, target: int, action: str) -> None:
     )
 
 
+def _neck_put_accepted(body: Any) -> tuple[bool, str]:
+    if not isinstance(body, dict):
+        return False, f"PUT response not JSON object: {body!r}"
+    if body.get("code") != 0:
+        return False, f"PUT code={body.get('code')!r} msg={body.get('msg')!r}"
+    data = body.get("data")
+    if isinstance(data, dict):
+        val = data.get(NECK_SERVO)
+        if val is True:
+            return True, ""
+        return False, f"PUT data.{NECK_SERVO}={val!r} (expected true)"
+    if data is True:
+        return True, ""
+    # Legacy robots: HTTP 200 + code 0 without per-servo map
+    if data is None and body.get("ok") is True:
+        return True, ""
+    return False, f"PUT missing data.{NECK_SERVO}=true body={body!r}"
+
+
 def put_neck_lr(
     client: YansheeHttpClient,
     angle: int,
     *,
     runtime_ms: int,
-) -> tuple[bool, str | None]:
-    runtime_ms = max(800, min(4000, int(runtime_ms)))
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    runtime_ms = max(1200, min(4000, int(runtime_ms)))
     target = clamp_neck(angle)
     payload = {"angles": {NECK_SERVO: target}, "runtime": runtime_ms}
     resp, err = client.request_ex(
@@ -148,38 +168,23 @@ def put_neck_lr(
     )
     url = client.url_for("servos/angles")
     if err is not None:
-        return False, err
+        return False, err, None
     assert resp is not None
-    if resp.ok:
-        return True, None
-    return False, format_request_failure(url, resp=resp)
+    from yanshee_http import _safe_json_text
 
-
-def wait_neck_reached(
-    client: YansheeHttpClient,
-    target: int,
-    *,
-    tolerance: float = NECK_TOLERANCE_DEG,
-    timeout_s: float = NECK_WAIT_REACHED_S,
-    poll_s: float = NECK_POLL_INTERVAL_S,
-    stop: threading.Event | None = None,
-) -> tuple[bool, int | None, str | None]:
-    deadline = time.time() + timeout_s
-    last: int | None = None
-    err_last: str | None = None
-    while time.time() < deadline:
-        if stop is not None and stop.is_set():
-            return False, last, "stopped"
-        cur, err = read_neck_lr(client)
-        if err is not None:
-            err_last = err
-        elif cur is not None:
-            last = cur
-            if abs(cur - target) <= tolerance:
-                return True, cur, None
-        if interruptible_sleep(poll_s, stop):
-            return False, last, err_last or "stopped"
-    return False, last, err_last
+    body = _safe_json_text(resp.content)
+    body_dict = body if isinstance(body, dict) else {"raw": body}
+    print(
+        f"[HEAD] PUT servos/angles status={resp.status_code} "
+        f"body={json.dumps(body_dict, ensure_ascii=False)[:500]}",
+        file=sys.stderr,
+    )
+    if not resp.ok:
+        return False, format_request_failure(url, resp=resp), body_dict
+    ok, why = _neck_put_accepted(body)
+    if not ok:
+        return False, why, body_dict
+    return True, None, body_dict
 
 
 def center_neck(
@@ -192,7 +197,7 @@ def center_neck(
     min_battery_pct: float = NECK_MOTION_MIN_BATTERY_PCT,
     stop: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Move NeckLR to ``target`` when needed; failures are logged, never raised."""
+    """Always issue a NeckLR PUT (readback is informational only)."""
     out: dict[str, Any] = {
         "target": clamp_neck(target),
         "moved": False,
@@ -200,6 +205,7 @@ def center_neck(
         "skip_reason": "",
     }
     tgt = out["target"]
+    runtime_ms = max(1200, int(runtime_ms))
 
     pct, bat_err = battery_percent(client)
     out["battery_percent"] = pct
@@ -215,15 +221,9 @@ def center_neck(
     before, read_err = read_neck_lr(client)
     out["before"] = before
     if read_err is not None:
-        out["skipped"] = True
-        out["skip_reason"] = f"read_failed: {read_err}"
-        print(f"[WARN] Neck center skipped: {read_err}", file=sys.stderr)
-        _head_log(None, tgt, f"skipped({out['skip_reason']})")
-        return out
-    if before is not None and abs(before - tgt) <= NECK_TOLERANCE_DEG:
-        out["after"] = before
-        _head_log(before, tgt, "already_centered")
-        return out
+        print(f"[HEAD] readback (info): {read_err}", file=sys.stderr)
+    elif before is not None:
+        print(f"[HEAD] readback (info): NeckLR={before}", file=sys.stderr)
 
     if skip_if_busy:
         busy, why = motion_reported_running(client)
@@ -235,7 +235,8 @@ def center_neck(
             _head_log(before, tgt, f"skipped({out['skip_reason']})")
             return out
 
-    ok, put_err = put_neck_lr(client, tgt, runtime_ms=runtime_ms)
+    ok, put_err, put_body = put_neck_lr(client, tgt, runtime_ms=runtime_ms)
+    out["put_response"] = put_body
     if not ok:
         out["skipped"] = True
         out["skip_reason"] = put_err or "put_failed"
@@ -243,14 +244,17 @@ def center_neck(
         _head_log(before, tgt, f"skipped({out['skip_reason']})")
         return out
 
-    reached, after, wait_err = wait_neck_reached(client, tgt, stop=stop)
-    out["moved"] = True
-    out["reached"] = reached
+    wait_s = runtime_ms / 1000.0 + max(settle_s, 0.5)
+    interruptible_sleep(wait_s, stop)
+
+    after, read_err2 = read_neck_lr(client)
     out["after"] = after
-    if wait_err:
-        out["wait_note"] = wait_err
-    if settle_s > 0:
-        interruptible_sleep(settle_s, stop)
+    if read_err2 is not None:
+        print(f"[HEAD] readback after move (info): {read_err2}", file=sys.stderr)
+    elif after is not None:
+        print(f"[HEAD] readback after move (info): NeckLR={after}", file=sys.stderr)
+
+    out["moved"] = True
     _head_log(after if after is not None else before, tgt, "moved")
     return out
 
