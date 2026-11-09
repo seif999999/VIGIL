@@ -37,6 +37,9 @@ PHRASE_ACCESS_DENIED = "Access denied."
 PHRASE_CANNOT_SEE = (
     "I cannot see you clearly. Please look straight at the camera."
 )
+PHRASE_EMPTY_GALLERY = (
+    "No one is registered yet. Please press E to register."
+)
 
 
 def enroll_success_phrase(identity: str) -> str:
@@ -54,20 +57,17 @@ def deny_phrase(
     detail: str,
     deny_kind: str,
     reason: str,
+    gallery_empty: bool = False,
+    pad_n_valid: int = 0,
 ) -> str:
     r = (reason or "").lower()
-    if deny_kind in (DENY_NO_FACE, DENY_OTHER) and (
-        "no_face" in r
-        or r.startswith("pad_invalid")
-        or r.startswith("pad_error")
-        or "identity_unavailable" in r
-        or "unsupported_pose" in r
-        or "pose_recenter" in r
-        or "interocular" in r
-    ):
-        return PHRASE_CANNOT_SEE
-    if deny_kind == DENY_OTHER and "identity_unavailable" in r:
-        return PHRASE_CANNOT_SEE
+    if gallery_empty and "identity_unavailable" in r:
+        return PHRASE_EMPTY_GALLERY
+    if "no_face" in r or pad_n_valid == 0:
+        if deny_kind in (DENY_NO_FACE, DENY_OTHER) or "no_face" in r:
+            if detail == "full" and "no_face" in r and deny_kind == DENY_NO_FACE:
+                return "I cannot see a face."
+            return PHRASE_CANNOT_SEE
     if detail == "full":
         if deny_kind == DENY_UNKNOWN_IDENTITY:
             return "Access denied. I do not recognise you."
@@ -87,11 +87,8 @@ def deny_phrase(
         DENY_UNCERTAIN,
     ):
         return PHRASE_ACCESS_DENIED
-    if deny_kind in (DENY_NO_FACE, DENY_OTHER):
-        if "no_face" in r or "identity_unavailable" in r or "unsupported_pose" in r:
-            return PHRASE_CANNOT_SEE
-        if deny_kind == DENY_NO_FACE:
-            return PHRASE_CANNOT_SEE
+    if deny_kind == DENY_NO_FACE:
+        return PHRASE_CANNOT_SEE
     return PHRASE_ACCESS_DENIED
 
 
@@ -108,8 +105,12 @@ class RobotVoiceController:
         self._worker = worker
         self._detail = detail if detail in ("minimal", "full") else "minimal"
         self._enroll_identity = enroll_identity
+        self._gallery_empty = False
         self._spoken_final: set[tuple[str, str]] = set()
         self._attempt_start_spoken: set[str] = set()
+
+    def set_gallery_empty(self, empty: bool) -> None:
+        self._gallery_empty = bool(empty)
 
     def set_enroll_identity(self, identity: str) -> None:
         self._enroll_identity = identity
@@ -161,7 +162,13 @@ class RobotVoiceController:
             return
         if fd in ("DENY", "CHALLENGE2_UNAVAILABLE"):
             dk = classify_deny_kind(fd, reason)
-            phrase = deny_phrase(detail=self._detail, deny_kind=dk, reason=reason)
+            phrase = deny_phrase(
+                detail=self._detail,
+                deny_kind=dk,
+                reason=reason,
+                gallery_empty=self._gallery_empty,
+                pad_n_valid=int(getattr(attempt, "pad_n_valid", 0) or 0),
+            )
             self._worker.speak(phrase, blocking=False, attempt_id=aid)
 
     def shutdown(self) -> None:

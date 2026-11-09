@@ -24,6 +24,7 @@ from challenge1_tts import (
 )
 from robot_tts import RobotTtsWorker
 from robot_voice import (
+    PHRASE_EMPTY_GALLERY,
     RobotVoiceController,
     deny_phrase,
     enroll_success_phrase,
@@ -134,7 +135,10 @@ class FakeYansheeHandler(BaseHTTPRequestHandler):
             state.servo_puts.append(dict(body))
             if "NeckLR" in angles:
                 state.neck_lr = int(angles["NeckLR"])
-            self._json(200, {"ok": True})
+            self._json(
+                200,
+                {"code": 0, "data": {"NeckLR": True}, "msg": "success"},
+            )
             return
         if self.path.startswith("/v1/servos/mode") and isinstance(body, dict):
             if str(body.get("mode", "")).lower() == "program":
@@ -340,6 +344,26 @@ class RobotVoiceMappingTests(unittest.TestCase):
 
     def test_deny_phrase_minimal_vs_full(self) -> None:
         self.assertEqual(
+            deny_phrase(
+                detail="minimal",
+                deny_kind="other",
+                reason="identity_unavailable",
+                gallery_empty=True,
+                pad_n_valid=8,
+            ),
+            PHRASE_EMPTY_GALLERY,
+        )
+        self.assertEqual(
+            deny_phrase(
+                detail="minimal",
+                deny_kind="other",
+                reason="identity_unavailable",
+                gallery_empty=False,
+                pad_n_valid=8,
+            ),
+            "Access denied.",
+        )
+        self.assertEqual(
             deny_phrase(detail="minimal", deny_kind="spoof", reason="pad_spoof"),
             "Access denied.",
         )
@@ -476,7 +500,7 @@ class NeckCenterTests(unittest.TestCase):
                 self.assertEqual(pct, 93.0)
                 self.assertIsNone(err)
 
-    def test_already_centered_no_put(self) -> None:
+    def test_always_puts_even_when_read_shows_center(self) -> None:
         with FakeYansheeServers() as srv:
             srv.state.neck_lr = DEFAULT_NECK_CENTER
             patches = _patch_robot_hosts(srv)
@@ -484,7 +508,36 @@ class NeckCenterTests(unittest.TestCase):
                 client = YansheeHttpClient("127.0.0.1")
                 client.require_battery_reachable()
                 center_neck(client, target=DEFAULT_NECK_CENTER, settle_s=0)
-                self.assertEqual(srv.state.servo_puts, [])
+                self.assertEqual(len(srv.state.servo_puts), 1)
+
+    def test_put_rejected_when_servo_bool_false(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+
+            def fake_put(self, method, path, **kwargs):
+                from types import SimpleNamespace
+
+                if method == "PUT" and "servos/angles" in path:
+                    payload = (
+                        b'{"code":0,"data":{"NeckLR":false},"msg":"success"}'
+                    )
+                    return (
+                        SimpleNamespace(
+                            ok=True,
+                            status_code=200,
+                            content=payload,
+                        ),
+                        None,
+                    )
+                return YansheeHttpClient.request_ex(self, method, path, **kwargs)
+
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                client.request_ex = fake_put.__get__(client, YansheeHttpClient)  # type: ignore[method-assign]
+                from yanshee_neck_center import center_neck
+
+                out = center_neck(client, target=90, settle_s=0)
+                self.assertTrue(out["skipped"])
 
     def test_off_center_one_put(self) -> None:
         with FakeYansheeServers() as srv:
@@ -508,7 +561,7 @@ class NeckCenterTests(unittest.TestCase):
                 self.assertTrue(out["skipped"])
                 self.assertEqual(srv.state.servo_puts, [])
 
-    def test_read_failure_continues(self) -> None:
+    def test_read_failure_still_puts(self) -> None:
         with FakeYansheeServers() as srv:
             srv.state.servo_read_ok = False
             patches = _patch_robot_hosts(srv)
@@ -518,8 +571,8 @@ class NeckCenterTests(unittest.TestCase):
                 self.assertIsNone(angle)
                 self.assertIsNotNone(err)
                 out = center_neck(client, target=90, settle_s=0)
-                self.assertTrue(out["skipped"])
-                self.assertEqual(srv.state.servo_puts, [])
+                self.assertTrue(out["moved"])
+                self.assertEqual(len(srv.state.servo_puts), 1)
 
 
 class RobotCameraTests(unittest.TestCase):

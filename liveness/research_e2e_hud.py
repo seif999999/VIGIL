@@ -12,7 +12,7 @@ from research_e2e_pad import FROZEN_PAD_WINDOW_S
 
 # Must match live_enrollment.LIVE_ENROLL_TIMEOUT_S (display only).
 HUD_ENROLL_TOTAL_S = 45.0
-HUD_EMPTY_GALLERY_HINT = "No enrolled users. Press E to enroll."
+HUD_EMPTY_GALLERY_HINT = "No one is registered yet. Press E to register."
 
 # BGR colors aligned with Webots robot states (event_parser body colours).
 HUD_CHECKING = (191, 115, 38)
@@ -98,11 +98,14 @@ def plain_language_reason(
     pad_state: str = "",
     real_person: str = "",
     known_person: str = "",
+    gallery_empty: bool = False,
 ) -> str:
     """Map internal reason codes to one short user-facing line."""
     if real_person == "YES" and known_person == "UNKNOWN":
         return "Real person, not recognized"
     r = (reason or "").lower()
+    if gallery_empty and "identity_unavailable" in r:
+        return HUD_EMPTY_GALLERY_HINT
     if phase == E2EPhase.ACCEPT or r in ("joint_confident_real_and_match",):
         return "Passed"
     if "pad_spoof" in r or pad_state == "SPOOF" or real_person == "NO":
@@ -111,7 +114,9 @@ def plain_language_reason(
         return "Not a live face"
     if "unknown_identity" in r:
         return "Face not recognized"
-    if "identity_unavailable" in r or "continuity" in r:
+    if "continuity" in r:
+        return "Face not recognized"
+    if "identity_unavailable" in r:
         return "Face not recognized"
     if "no_face" in r or face_decision in ("NO_FACE",) or face_count == 0:
         return "No face"
@@ -275,6 +280,7 @@ def build_simple_hud_model(
             pad_state=pad_state,
             real_person=real_l,
             known_person=known_l,
+            gallery_empty=gallery_empty,
         )
 
     live_s = f"{live_fasnet_real:.2f}" if live_fasnet_real is not None else "—"

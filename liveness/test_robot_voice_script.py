@@ -10,6 +10,7 @@ from robot_voice import (
     PHRASE_ACCESS_DENIED,
     PHRASE_ATTEMPT_START,
     PHRASE_CANNOT_SEE,
+    PHRASE_EMPTY_GALLERY,
     PHRASE_RECENTER,
     PHRASE_RETRY,
     enroll_success_phrase,
@@ -34,6 +35,21 @@ class RobotVoiceScriptTests(unittest.TestCase):
             "Regenerate ROBOT_VOICE_SCRIPT.md from robot_voice_catalog.render_robot_voice_script_md()",
         )
 
+    def test_empty_gallery_deny_phrase(self) -> None:
+        from attempt_logger import DENY_OTHER
+        from robot_voice import deny_phrase
+
+        self.assertEqual(
+            deny_phrase(
+                detail="minimal",
+                deny_kind=DENY_OTHER,
+                reason="identity_unavailable",
+                gallery_empty=True,
+                pad_n_valid=8,
+            ),
+            PHRASE_EMPTY_GALLERY,
+        )
+
     def test_catalog_contains_runtime_constants(self) -> None:
         phrases = catalog_phrases_unique()
         for required in (
@@ -42,6 +58,7 @@ class RobotVoiceScriptTests(unittest.TestCase):
             PHRASE_RECENTER,
             PHRASE_ACCESS_DENIED,
             PHRASE_CANNOT_SEE,
+            PHRASE_EMPTY_GALLERY,
             "Access granted. Welcome, <name>.",
             enroll_success_phrase("<name>"),
             "Look left",

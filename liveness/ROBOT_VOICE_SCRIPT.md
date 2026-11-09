@@ -13,7 +13,8 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | — | I cannot see you clearly. Please look straight at the camera. | speak_instruction('Face the camera') during post-C1 or unsupported-pose recenter | yes | yes | challenge |
 | last | Access granted. Welcome, <name>. | Final ACCEPT (matched identity spoken via speech_display_name) | yes | yes | challenge, passive |
 | last | Access denied. | Final DENY minimal (spoof, unknown, challenge fail, uncertain, generic) | yes | no | challenge, passive |
-| last | I cannot see you clearly. Please look straight at the camera. | Final DENY minimal (no_face, identity_unavailable, unsupported_pose reasons) | yes | no | challenge, passive |
+| last | I cannot see you clearly. Please look straight at the camera. | Final DENY minimal (no_face or pad_n_valid==0) | yes | no | challenge, passive |
+| last | No one is registered yet. Please press E to register. | Final DENY minimal (empty gallery + identity_unavailable) | yes | no | challenge, passive |
 | last | Access denied. I do not recognise you. | Final DENY (deny_kind=unknown_identity) | no | yes | challenge, passive |
 | last | Access denied. This does not look like a live face. | Final DENY (deny_kind=spoof) | no | yes | challenge, passive |
 | last | I cannot see a face. | Final DENY (deny_kind=no_face) | no | yes | challenge, passive |
