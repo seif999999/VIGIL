@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from session_camera import is_robot_camera, require_robot_ip
+from session_shutdown import interruptible_sleep
 from yanshee_http import YansheeHttpClient, format_request_failure
 
 NECK_SERVO = "NeckLR"
@@ -148,11 +150,14 @@ def wait_neck_reached(
     tolerance: float = NECK_TOLERANCE_DEG,
     timeout_s: float = NECK_WAIT_REACHED_S,
     poll_s: float = NECK_POLL_INTERVAL_S,
+    stop: threading.Event | None = None,
 ) -> tuple[bool, int | None, str | None]:
     deadline = time.time() + timeout_s
     last: int | None = None
     err_last: str | None = None
     while time.time() < deadline:
+        if stop is not None and stop.is_set():
+            return False, last, "stopped"
         cur, err = read_neck_lr(client)
         if err is not None:
             err_last = err
@@ -160,7 +165,8 @@ def wait_neck_reached(
             last = cur
             if abs(cur - target) <= tolerance:
                 return True, cur, None
-        time.sleep(poll_s)
+        if interruptible_sleep(poll_s, stop):
+            return False, last, err_last or "stopped"
     return False, last, err_last
 
 
@@ -172,6 +178,7 @@ def center_neck(
     settle_s: float = NECK_SETTLE_AFTER_S,
     skip_if_busy: bool = True,
     min_battery_pct: float = NECK_MOTION_MIN_BATTERY_PCT,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Move NeckLR to ``target`` when needed; failures are logged, never raised."""
     out: dict[str, Any] = {
@@ -219,14 +226,14 @@ def center_neck(
         print(f"[WARN] Neck center PUT failed: {out['skip_reason']}", file=sys.stderr)
         return out
 
-    reached, after, wait_err = wait_neck_reached(client, tgt)
+    reached, after, wait_err = wait_neck_reached(client, tgt, stop=stop)
     out["moved"] = True
     out["reached"] = reached
     out["after"] = after
     if wait_err:
         out["wait_note"] = wait_err
     if settle_s > 0:
-        time.sleep(settle_s)
+        interruptible_sleep(settle_s, stop)
     return out
 
 
@@ -264,4 +271,8 @@ class YansheeNeckCenter:
         if not aid or aid in self._centered_attempts:
             return
         self._centered_attempts.add(aid)
-        center_neck(self.client, target=self.target)
+        center_neck(
+            self.client,
+            target=self.target,
+            stop=getattr(self, "_stop_event", None),
+        )

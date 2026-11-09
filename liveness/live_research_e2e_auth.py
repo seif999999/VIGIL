@@ -128,6 +128,7 @@ from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_
 from research_e2e_perf import LatestFrameReader, SessionProfiler
 from robot_tts import RobotTtsWorker
 from robot_voice import RobotVoiceController
+from session_shutdown import ROBOT_STEP_BUDGET_S, SessionShutdown, install_stack_diagnostics
 from yanshee_http import YansheeHttpClient
 from yanshee_neck_center import YansheeNeckCenter
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
@@ -843,7 +844,13 @@ def _apply_pad_route(
         attempt.telemetry.on_route(attempt, route)
 
 
-def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
+def run_session(
+    args: argparse.Namespace,
+    interrupt: InterruptFlag,
+    shutdown: SessionShutdown | None = None,
+) -> int:
+    shutdown = shutdown or SessionShutdown(interrupt)
+    setattr(args, "_session_stop", shutdown.stop_event)
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
@@ -979,6 +986,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             laptop_fallback=_laptop_fallback,
             allow_laptop_fallback=not bool(getattr(args, "no_laptop_fallback", False)),
             profiler_stage=_profiler_cm if profiler.enabled else None,
+            stop_event=shutdown.stop_event,
         )
         worker.startup()
         robot_voice = RobotVoiceController(
@@ -1069,6 +1077,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     cap = LatestFrameReader(
         cap,
         profiler=profiler if profiler.enabled else None,
+        stop_event=shutdown.stop_event,
     )
     # Best-effort backend label for Camo / MSMF / DSHOW debugging.
     backend_name = type(cap).__name__
@@ -1085,6 +1094,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
     print(f"[INFO] Camera opened {cam_label} capture={backend_name}")
     neck_center: YansheeNeckCenter | None = getattr(attempt, "neck_center", None)
     if neck_center is not None:
+        neck_center._stop_event = shutdown.stop_event
         neck_center.before_attempt_start(attempt, telemetry_hold=False)
     tele.start(attempt)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -1102,8 +1112,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
 
     def _handle_session_key(key: int) -> None:
         nonlocal debug, capture_once
-        if key in QUIT_KEY_CODES:
-            interrupt.set()
+        if shutdown.key_requests_quit(key):
+            return
         if key in (ord("r"), ord("R")):
             _reset_attempt(attempt, pad_buf)
         if key in (ord("d"), ord("D")):
@@ -1150,8 +1160,49 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         on_key=_handle_session_key,
         preview_closed_fn=preview_window_closed,
         on_frame_shown=_on_display_frame,
+        stop_event=shutdown.stop_event,
     )
     display_loop.start()
+
+    def _register_shutdown_cleanups() -> None:
+        def _flush_telemetry() -> None:
+            tele.ensure_finished(attempt)
+            tele.abandon(attempt, "session_end")
+
+        shutdown.register("telemetry", _flush_telemetry)
+        shutdown.register("webots_sender", sender.close)
+        if preview is not None:
+            shutdown.register("webots_preview", preview.close)
+
+        def _release_camera() -> None:
+            try:
+                cap.release()
+            except Exception:  # noqa: BLE001
+                pass
+
+        shutdown.register("camera", _release_camera)
+
+        def _stop_display() -> None:
+            if display_loop is not None:
+                display_loop.stop()
+
+        shutdown.register("display_loop", _stop_display)
+        shutdown.register("opencv_windows", lambda: cv2.destroyAllWindows())
+
+        def _robot_voice() -> None:
+            if robot_voice is not None:
+                robot_voice.shutdown()
+            clear_robot_speech_backend()
+
+        shutdown.register("robot_voice", _robot_voice)
+
+        def _robot_volume() -> None:
+            if robot_http is not None and robot_vol_restore is not None:
+                robot_http.set_volume(robot_vol_restore)
+
+        shutdown.register("robot_volume", _robot_volume)
+
+    _register_shutdown_cleanups()
     last_eval_t = 0.0
     # 0 = evaluate every usable preview frame (tests / high-rate research).
     eval_interval_s = max(0.0, float(args.min_interval_ms) / 1000.0)
@@ -1197,7 +1248,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             identity=name,
             live_path=live_path,
             poll_key=poll_key_code,
-            interrupt_check=lambda: interrupt.is_set,
+            interrupt_check=shutdown.stop_event.is_set,
             min_interval_s=eval_interval_s,
             on_hold_telemetry=(
                 (lambda: tele.hold_events()) if tele is not None else None
@@ -1254,7 +1305,9 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                 tele.ensure_finished(attempt)  # logs/sends once per attempt
                 ok, frame = cap.read()
                 _publish_hud(frame_ok=ok and frame is not None)
-                if preview_window_closed(WINDOW):
+                if shutdown.window_closed_requests_quit(
+                    WINDOW, preview_window_closed(WINDOW)
+                ):
                     break
                 continue
 
@@ -1288,7 +1341,8 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
                         expected_identity=attempt.expected_identity,
                         timing=c1_timing,
                         speak=not args.no_tts,
-                        interrupt_check=lambda: interrupt.is_set,
+                        interrupt_check=shutdown.stop_event.is_set,
+                        stop_event=shutdown.stop_event,
                         n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
                         on_prompt=lambda i, n, d, seq: tele.on_challenge_prompt(
                             attempt, i, n, d, seq
@@ -1887,32 +1941,15 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
             if interrupt.is_set:
                 break
     finally:
-        tele.ensure_finished(attempt)
-        tele.abandon(attempt, "session_end")  # INCOMPLETE row if mid-attempt
-        sender.close()
-        if preview is not None:
-            preview.close()
-        try:
-            cap.release()
-        except Exception:  # noqa: BLE001
-            pass
-        if display_loop is not None:
-            display_loop.stop()
-        try:
-            cv2.destroyAllWindows()
-        except Exception:  # noqa: BLE001
-            pass
+        if not shutdown._reason:
+            shutdown._reason = interrupt.signal_reason() or "session_finally"
+        shutdown.run_shutdown(ROBOT_STEP_BUDGET_S)
         attempt.log(
             f"session end phase={attempt.phase.value} "
             f"decision={attempt.last_decision.value} reason={attempt.last_reason}"
         )
         if profiler.enabled:
             print(profiler.report(), file=sys.stderr)
-        if robot_voice is not None:
-            robot_voice.shutdown()
-        clear_robot_speech_backend()
-        if robot_http is not None and robot_vol_restore is not None:
-            robot_http.set_volume(robot_vol_restore)
     return 0
 
 
@@ -2165,12 +2202,14 @@ def main(argv: list[str] | None = None) -> int:
     if handle_live_clear_cli(args):
         return 0
     interrupt = InterruptFlag()
-    interrupt.install()
+    shutdown = SessionShutdown(interrupt)
+    install_stack_diagnostics(interrupt)
+    shutdown.install_windows_console_handler()
     code = 0
 
     def _run() -> None:
         nonlocal code
-        code = run_session(args, interrupt)
+        code = run_session(args, interrupt, shutdown)
 
     run_with_interrupt_guard(_run, interrupt)
     return code

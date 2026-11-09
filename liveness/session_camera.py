@@ -37,10 +37,12 @@ def open_session_camera(args: Namespace) -> Any:
         ip = require_robot_ip(args, context="--camera robot")
         force = bool(getattr(args, "robot_force", False))
         resolution = str(getattr(args, "robot_resolution", "640x480"))
+        stop_event = getattr(args, "_session_stop", None)
         cap, _url = open_yanshee_robot_camera(
             ip,
             resolution=resolution,
             force=force,
+            stop_event=stop_event,
         )
         return cap
 

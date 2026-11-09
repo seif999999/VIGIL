@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 
 from attempt_telemetry import AttemptTelemetry
@@ -200,10 +201,14 @@ class FakeMjpegHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         boundary = b"frame"
+        img = np.random.default_rng(1).integers(40, 200, (120, 160, 3), dtype=np.uint8)
+        _ok, jpeg = cv2.imencode(".jpg", img)
+        jpeg_bytes = jpeg.tobytes()
         frame = (
             b"--" + boundary + b"\r\n"
             b"Content-Type: image/jpeg\r\n\r\n"
-            b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9\r\n"
+            + jpeg_bytes
+            + b"\r\n"
         )
         self.send_response(200)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
@@ -391,26 +396,35 @@ class RobotReachabilityTests(unittest.TestCase):
     def test_runner_camera_startup_with_partial_api(self) -> None:
         with FakeYansheeServers() as srv:
             patches = _patch_robot_hosts(srv)
-            frame = np.random.default_rng(2).integers(30, 200, (120, 160, 3), dtype=np.uint8)
-            fake_cap = MagicMock()
-            fake_cap.isOpened.return_value = True
-            fake_cap.read.side_effect = [(True, frame)] * 5
-            with patches[0], patches[1], patch("cv2.VideoCapture", return_value=fake_cap):
+            with patches[0], patches[1]:
                 args = SimpleNamespace(
                     camera="robot",
                     robot_ip="127.0.0.1",
                     robot_resolution="640x480",
                     robot_force=False,
+                    _session_stop=threading.Event(),
                 )
                 cap = open_session_camera(args)
+                self.assertTrue(cap.isOpened())
+                deadline = time.monotonic() + 3.0
+                ok, frame = False, None
+                while time.monotonic() < deadline:
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ok)
+                self.assertIsNotNone(frame)
                 worker = RobotTtsWorker(
                     "127.0.0.1",
                     laptop_fallback=lambda t, b: None,
                     allow_laptop_fallback=False,
+                    stop_event=args._session_stop,
                 )
                 self.assertTrue(worker.startup())
                 cap.release()
                 worker.shutdown()
+                self.assertFalse(srv.state.stream_open)
 
 
 class NeckCenterTests(unittest.TestCase):
@@ -482,20 +496,23 @@ class RobotCameraTests(unittest.TestCase):
         with FakeYansheeServers() as srv:
             srv.state.stream_open = True
             patches = _patch_robot_hosts(srv)
-            frame = np.random.default_rng(2).integers(30, 200, (120, 160, 3), dtype=np.uint8)
-            fake_cap = MagicMock()
-            fake_cap.isOpened.return_value = True
-            fake_cap.read.side_effect = [(True, frame), (True, frame), (True, frame)]
-            with patches[0], patches[1], patch("cv2.VideoCapture", return_value=fake_cap):
+            with patches[0], patches[1]:
                 args = SimpleNamespace(
                     camera="robot",
                     robot_ip="127.0.0.1",
                     robot_resolution="640x480",
                     robot_force=True,
+                    _session_stop=threading.Event(),
                 )
                 cap = open_session_camera(args)
                 self.assertIsInstance(cap, YansheeRobotCapture)
-                ok, frm = cap.read()
+                deadline = time.monotonic() + 3.0
+                ok, frm = False, None
+                while time.monotonic() < deadline:
+                    ok, frm = cap.read()
+                    if ok and frm is not None:
+                        break
+                    time.sleep(0.05)
                 self.assertTrue(ok)
                 cap.release()
                 self.assertTrue(srv.state.stream_open)

@@ -13,6 +13,7 @@ Does not change default live_friend_auth Challenge 1 behavior.
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -23,6 +24,7 @@ import numpy as np
 from auth_pipeline import FriendAuthPipeline
 from challenge1_pose import HeadDirection, PoseThresholds, pose_from_landmarks
 from challenge1_runner import draw_challenge1_hud
+from session_shutdown import interruptible_sleep
 from challenge1_session import (
     Challenge1Config,
     Challenge1HudState,
@@ -191,6 +193,7 @@ def run_research_challenge1_interactive(
     on_prompt: Callable[[int, int, HeadDirection, tuple[HeadDirection, ...]], None]
     | None = None,
     clock: Callable[[], float] = time.perf_counter,
+    stop_event: Any | None = None,
 ) -> Challenge1Result:
     """
     1- or 2-step ordered Challenge 1 for research E2E.
@@ -386,7 +389,14 @@ def run_research_challenge1_interactive(
                 # Blocking: movement window must not start mid-sentence.
                 speak_instruction(instr.spoken, blocking=True)
             if timing.post_speech_pause_s > 0:
-                time.sleep(timing.post_speech_pause_s)
+                import threading
+
+                stop_ev = (
+                    stop_event
+                    if isinstance(stop_event, threading.Event)
+                    else None
+                )
+                interruptible_sleep(timing.post_speech_pause_s, stop_ev)
             listen_mode = False
             session.on_instruction_spoken()
             print(

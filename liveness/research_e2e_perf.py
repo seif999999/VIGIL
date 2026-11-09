@@ -119,26 +119,38 @@ class LatestFrameReader:
         cap: Any,
         *,
         profiler: SessionProfiler | None = None,
+        stop_event: Any | None = None,
     ) -> None:
         self._cap = cap
         self._profiler = profiler
+        self._session_stop = stop_event
         self._lock = threading.Lock()
         self._frame: Any = None
         self._ok = False
         self._stop = threading.Event()
-        ok0, frame0 = self._cap.read()
-        if ok0 and frame0 is not None:
-            self._ok = True
-            self._frame = frame0
+        if not self._halted():
+            ok0, frame0 = self._cap.read()
+            if ok0 and frame0 is not None:
+                self._ok = True
+                self._frame = frame0
         self._thread = threading.Thread(
             target=self._loop, name="latest-frame-reader", daemon=True
         )
         self._thread.start()
 
+    def _halted(self) -> bool:
+        if self._stop.is_set():
+            return True
+        if self._session_stop is not None and self._session_stop.is_set():
+            return True
+        return False
+
     def _loop(self) -> None:
-        while not self._stop.is_set():
+        while not self._halted():
             ok, frame = self._cap.read()
             if not ok or frame is None:
+                if self._session_stop is not None and self._session_stop.wait(0.005):
+                    break
                 time.sleep(0.005)
                 continue
             with self._lock:

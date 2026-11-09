@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sys
 import time
 from typing import Any, Literal
 
 import requests
 
-HTTP_TIMEOUT_S = 8.0
+_log = logging.getLogger(__name__)
+
+HTTP_TIMEOUT_S = 3.0
+ROBOT_HTTP_TIMEOUT_S = 3.0
+REACHABILITY_TIMEOUT_S = 3.0
+REACHABILITY_RETRIES = 2
 MJPEG_PROBE_TIMEOUT_S = 3.0
 TTS_POLL_INTERVAL_S = 0.2
 TTS_IDLE_TIMEOUT_S = 20.0
@@ -29,6 +36,13 @@ def api_base(robot_ip: str) -> str:
     return f"http://{robot_ip.strip()}:9090/v1"
 
 
+def make_robot_session() -> requests.Session:
+    sess = requests.Session()
+    sess.trust_env = False
+    sess.headers.setdefault("User-Agent", "vigil-yanshee")
+    return sess
+
+
 def _safe_json_text(raw: bytes) -> Any:
     if not raw:
         return None
@@ -39,12 +53,37 @@ def _safe_json_text(raw: bytes) -> Any:
         return None
 
 
+def _body_snippet(content: bytes | None, *, limit: int = 200) -> str:
+    if not content:
+        return ""
+    return content.decode("utf-8", errors="replace")[:limit]
+
+
+def format_request_failure(
+    url: str,
+    *,
+    exc: BaseException | None = None,
+    resp: requests.Response | None = None,
+) -> str:
+    if exc is not None:
+        return f"url={url} exception={type(exc).__name__}: {exc}"
+    if resp is not None:
+        return (
+            f"url={url} status={resp.status_code} "
+            f"body={_body_snippet(resp.content)!r}"
+        )
+    return f"url={url} failure=unknown"
+
+
 class YansheeHttpClient:
     def __init__(self, robot_ip: str, *, session: requests.Session | None = None) -> None:
         self.robot_ip = robot_ip.strip()
         self.base = api_base(self.robot_ip)
-        self._session = session or requests.Session()
-        self._session.headers.setdefault("User-Agent", "vigil-yanshee")
+        self._session = session or make_robot_session()
+        self._session.trust_env = False
+
+    def url_for(self, path: str) -> str:
+        return f"{self.base}/{path.lstrip('/')}"
 
     def request(
         self,
@@ -54,15 +93,77 @@ class YansheeHttpClient:
         timeout: float = HTTP_TIMEOUT_S,
         **kwargs: Any,
     ) -> requests.Response | None:
-        url = f"{self.base}/{path.lstrip('/')}"
-        try:
-            return self._session.request(method, url, timeout=timeout, **kwargs)
-        except requests.RequestException:
-            return None
+        resp, _err = self.request_ex(method, path, timeout=timeout, **kwargs)
+        return resp
 
-    def get_versions(self) -> bool:
-        resp = self.request("GET", "devices/versions")
-        return resp is not None and resp.ok
+    def request_ex(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout: float | tuple[float, float] | None = None,
+        **kwargs: Any,
+    ) -> tuple[requests.Response | None, str | None]:
+        if timeout is None:
+            timeout = (ROBOT_HTTP_TIMEOUT_S, ROBOT_HTTP_TIMEOUT_S)
+        elif isinstance(timeout, (int, float)):
+            timeout = (float(timeout), float(timeout))
+        url = self.url_for(path)
+        try:
+            resp = self._session.request(method, url, timeout=timeout, **kwargs)
+            return resp, None
+        except requests.RequestException as exc:
+            return None, format_request_failure(url, exc=exc)
+
+    def require_battery_reachable(self) -> dict[str, Any]:
+        """API liveness: GET devices/battery, HTTP 200 and JSON ``code`` == 0."""
+        url = self.url_for("devices/battery")
+        last_err = f"url={url} failure=no attempts"
+        attempts = 1 + REACHABILITY_RETRIES
+        for _ in range(attempts):
+            resp, err = self.request_ex(
+                "GET",
+                "devices/battery",
+                timeout=REACHABILITY_TIMEOUT_S,
+            )
+            if err is not None:
+                last_err = err
+                continue
+            assert resp is not None
+            if resp.status_code != 200:
+                last_err = format_request_failure(url, resp=resp)
+                continue
+            data = _safe_json_text(resp.content)
+            if isinstance(data, dict) and data.get("code") == 0:
+                return data
+            last_err = (
+                f"url={url} status=200 "
+                f"body={_body_snippet(resp.content)!r} "
+                "(expected JSON with code==0)"
+            )
+        raise RuntimeError(last_err)
+
+    def verify_battery_reachable(self) -> tuple[bool, str]:
+        try:
+            self.require_battery_reachable()
+            return True, ""
+        except RuntimeError as exc:
+            return False, str(exc)
+
+    def log_optional_get(self, path: str, label: str) -> None:
+        """Non-fatal probe (versions, volume, etc.)."""
+        resp, err = self.request_ex("GET", path, timeout=REACHABILITY_TIMEOUT_S)
+        url = self.url_for(path)
+        if err is not None:
+            print(f"[WARN] Robot {label} optional GET failed: {err}", file=sys.stderr)
+            return
+        assert resp is not None
+        if not resp.ok:
+            print(
+                f"[WARN] Robot {label} optional GET failed: "
+                f"{format_request_failure(url, resp=resp)}",
+                file=sys.stderr,
+            )
 
     def get_volume(self) -> int | None:
         resp = self.request("GET", "devices/volume")
@@ -102,20 +203,33 @@ class YansheeHttpClient:
                     if chunk:
                         return True, url
                 resp.close()
-            except requests.RequestException:
+            except requests.RequestException as exc:
+                _log.debug("mjpeg probe %s: %s", url, exc)
                 continue
         return False, None
 
-    def open_stream(self, resolution: str) -> bool:
-        resp = self.request(
+    def open_stream(
+        self,
+        resolution: str,
+        *,
+        timeout_s: float = ROBOT_HTTP_TIMEOUT_S,
+    ) -> tuple[bool, str]:
+        resp, err = self.request_ex(
             "POST",
             "visions/streams",
             json={"resolution": resolution},
+            timeout=timeout_s,
         )
-        return resp is not None and resp.ok
+        url = self.url_for("visions/streams")
+        if err is not None:
+            return False, err
+        assert resp is not None
+        if resp.ok:
+            return True, ""
+        return False, format_request_failure(url, resp=resp)
 
-    def close_stream(self) -> bool:
-        resp = self.request("DELETE", "visions/streams")
+    def close_stream(self, *, timeout_s: float = ROBOT_HTTP_TIMEOUT_S) -> bool:
+        resp, _ = self.request_ex("DELETE", "visions/streams", timeout=timeout_s)
         return resp is not None and resp.ok
 
     def read_tts_status(self, timestamp: int) -> dict[str, Any] | None:
@@ -196,8 +310,14 @@ class YansheeHttpClient:
 
 def detect_tts_format(client: YansheeHttpClient) -> TtsFormat | None:
     """Try simple then wrapped format with a short probe phrase."""
-    if not client.get_versions():
+    ok, detail = client.verify_battery_reachable()
+    if not ok:
+        print(
+            f"[WARN] Robot TTS startup skipped (API check failed): {detail}",
+            file=sys.stderr,
+        )
         return None
+    client.log_optional_get("devices/versions", "versions")
     stamp = int(time.time() * 1000)
     for fmt, put_fn in (
         ("simple", client.put_tts_simple),
@@ -223,16 +343,26 @@ def wait_tts_idle(
     *,
     timeout_s: float = TTS_IDLE_TIMEOUT_S,
     poll_s: float = TTS_POLL_INTERVAL_S,
+    stop: Any | None = None,
 ) -> tuple[bool, float]:
+    import threading
+
     t0 = time.perf_counter()
     deadline = time.time() + timeout_s
+    stop_ev = stop if isinstance(stop, threading.Event) else None
     while time.time() < deadline:
+        if stop_ev is not None and stop_ev.is_set():
+            return False, time.perf_counter() - t0
         st = client.read_tts_status(timestamp)
         if st and str(st.get("status", "")).lower() == "idle":
             ts = st.get("timestamp")
             if ts is None or int(ts) == int(timestamp):
                 return True, time.perf_counter() - t0
-        time.sleep(poll_s)
+        if stop_ev is not None:
+            if stop_ev.wait(timeout=min(poll_s, 0.2)):
+                return False, time.perf_counter() - t0
+        else:
+            time.sleep(poll_s)
     return False, time.perf_counter() - t0
 
 

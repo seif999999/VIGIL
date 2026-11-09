@@ -2,18 +2,97 @@
 
 from __future__ import annotations
 
-import atexit
 import sys
 import threading
 import time
 from typing import Any, Callable
 
 import cv2
+import numpy as np
 
+from session_shutdown import ROBOT_STEP_BUDGET_S, interruptible_sleep
 from yanshee_http import (
     DEFAULT_ROBOT_RESOLUTION,
+    ROBOT_HTTP_TIMEOUT_S,
     YansheeHttpClient,
+    make_robot_session,
 )
+
+
+def _decode_jpeg_from_buffer(buf: bytearray) -> tuple[Any | None, bool]:
+    start = buf.find(b"\xff\xd8")
+    if start < 0:
+        if len(buf) > 1_000_000:
+            del buf[:-256]
+        return None, False
+    end = buf.find(b"\xff\xd9", start + 2)
+    if end < 0:
+        return None, False
+    chunk = bytes(buf[start : end + 2])
+    del buf[: end + 1]
+    frame = cv2.imdecode(np.frombuffer(chunk, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return frame, frame is not None
+
+
+class _MjpegReader:
+    def __init__(
+        self,
+        url: str,
+        *,
+        stop: threading.Event,
+        session: Any | None = None,
+    ) -> None:
+        self._url = url
+        self._stop = stop
+        self._session = session or make_robot_session()
+        self._lock = threading.Lock()
+        self._frame: Any | None = None
+        self._ok = False
+        self._thread = threading.Thread(
+            target=self._loop, name="yanshee-mjpeg-reader", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        buf = bytearray()
+        timeout = (ROBOT_HTTP_TIMEOUT_S, ROBOT_HTTP_TIMEOUT_S)
+        while not self._stop.is_set():
+            try:
+                resp = self._session.get(
+                    self._url,
+                    stream=True,
+                    timeout=timeout,
+                )
+                if resp.status_code != 200:
+                    resp.close()
+                    if interruptible_sleep(0.2, self._stop):
+                        return
+                    continue
+                for chunk in resp.iter_content(chunk_size=2048):
+                    if self._stop.is_set():
+                        resp.close()
+                        return
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    frame, got = _decode_jpeg_from_buffer(buf)
+                    if got and frame is not None:
+                        with self._lock:
+                            self._frame = frame
+                            self._ok = True
+                resp.close()
+            except Exception:  # noqa: BLE001
+                if interruptible_sleep(0.2, self._stop):
+                    return
+
+    def read_copy(self) -> tuple[bool, Any | None]:
+        with self._lock:
+            if self._frame is None:
+                return False, None
+            return self._ok, self._frame.copy()
+
+    def join(self, timeout_s: float = 1.0) -> None:
+        self._thread.join(timeout=timeout_s)
 
 
 class YansheeRobotCapture:
@@ -25,100 +104,64 @@ class YansheeRobotCapture:
         *,
         client: YansheeHttpClient,
         opened_stream: bool,
-        reconnect_attempts: int = 5,
-        reconnect_delay_s: float = 0.5,
+        stop_event: threading.Event | None = None,
+        reconnect_attempts: int = 3,
+        reconnect_delay_s: float = 0.3,
     ) -> None:
         self.stream_url = stream_url
         self._client = client
         self._opened_stream = opened_stream
         self._reconnect_attempts = max(1, int(reconnect_attempts))
         self._reconnect_delay_s = float(reconnect_delay_s)
-        self._cap: cv2.VideoCapture | None = None
-        self._lock = threading.Lock()
+        self._stop = stop_event or threading.Event()
         self._released = False
-        self._open_capture()
-        self._register_cleanup()
+        self._reader = _MjpegReader(stream_url, stop=self._stop)
 
-    def _register_cleanup(self) -> None:
-        atexit.register(self._atexit_cleanup)
+    def isOpened(self) -> bool:  # noqa: N802
+        return not self._released
 
-    def _atexit_cleanup(self) -> None:
-        try:
-            self.release()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _open_capture(self) -> bool:
-        cap = cv2.VideoCapture(self.stream_url)
-        if not cap.isOpened():
-            return False
-        with self._lock:
-            if self._cap is not None:
-                self._cap.release()
-            self._cap = cap
-        return True
+    def read(self) -> tuple[bool, Any]:
+        if self._released or self._stop.is_set():
+            return False, None
+        ok, frame = self._reader.read_copy()
+        if ok and frame is not None:
+            return True, frame
+        if not self._released and not self._stop.is_set():
+            if self._reconnect():
+                return self._reader.read_copy()
+        return False, None
 
     def _reconnect(self) -> bool:
         for _ in range(self._reconnect_attempts):
-            if self._released:
+            if self._released or self._stop.is_set():
                 return False
             if self._opened_stream:
-                self._client.open_stream(DEFAULT_ROBOT_RESOLUTION)
-                time.sleep(0.6)
-            if self._open_capture():
-                return True
-            time.sleep(self._reconnect_delay_s)
-        return False
-
-    def isOpened(self) -> bool:  # noqa: N802
-        with self._lock:
-            return bool(self._cap is not None and self._cap.isOpened())
-
-    def read(self) -> tuple[bool, Any]:
-        with self._lock:
-            cap = self._cap
-        if cap is None or self._released:
-            return False, None
-        ok, frame = cap.read()
-        if ok and frame is not None:
-            return True, frame
-        if self._reconnect():
-            with self._lock:
-                cap = self._cap
-            if cap is not None:
-                return cap.read()
-        return False, None
+                self._client.open_stream(
+                    DEFAULT_ROBOT_RESOLUTION,
+                    timeout_s=ROBOT_HTTP_TIMEOUT_S,
+                )
+                if interruptible_sleep(0.3, self._stop):
+                    return False
+            if interruptible_sleep(self._reconnect_delay_s, self._stop):
+                return False
+        return not self._stop.is_set()
 
     def get(self, prop: int) -> float:
-        with self._lock:
-            cap = self._cap
-        if cap is None:
-            return 0.0
-        try:
-            return float(cap.get(prop))
-        except Exception:  # noqa: BLE001
-            return 0.0
+        _ = prop
+        return 0.0
 
     def set(self, prop: int, value: float) -> bool:
-        with self._lock:
-            cap = self._cap
-        if cap is None:
-            return False
-        try:
-            return bool(cap.set(prop, value))
-        except Exception:  # noqa: BLE001
-            return False
+        _ = prop, value
+        return False
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
-        with self._lock:
-            if self._cap is not None:
-                self._cap.release()
-                self._cap = None
+        self._stop.set()
+        self._reader.join(timeout_s=1.0)
         if self._opened_stream:
-            self._client.close_stream()
+            self._client.close_stream(timeout_s=min(ROBOT_HTTP_TIMEOUT_S, ROBOT_STEP_BUDGET_S))
 
 
 def open_yanshee_robot_camera(
@@ -129,14 +172,18 @@ def open_yanshee_robot_camera(
     validate_reads: int = 12,
     min_usable: int = 1,
     settle_s: float = 0.4,
+    stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> tuple[YansheeRobotCapture, str]:
     """Open robot MJPEG stream; refuse if another client owns it unless ``force``."""
     from live_runtime import frame_is_usable
 
     client = YansheeHttpClient(robot_ip)
-    if not client.get_versions():
-        raise RuntimeError(f"Yanshee API unreachable at {client.base}")
+    try:
+        client.require_battery_reachable()
+    except RuntimeError as exc:
+        raise RuntimeError(f"Yanshee API unreachable: {exc}") from exc
+    client.log_optional_get("devices/versions", "versions")
 
     active, existing_url = client.probe_mjpeg_active()
     opened_by_us = False
@@ -146,10 +193,14 @@ def open_yanshee_robot_camera(
             "Pass --robot-force to share the existing stream, or close it on the robot."
         )
     if not active:
-        if not client.open_stream(resolution):
-            raise RuntimeError(f"POST visions/streams failed for resolution={resolution!r}")
+        ok, err = client.open_stream(resolution, timeout_s=ROBOT_HTTP_TIMEOUT_S)
+        if not ok:
+            raise RuntimeError(
+                f"POST visions/streams failed for resolution={resolution!r}: {err}"
+            )
         opened_by_us = True
-        time.sleep(0.8)
+        if interruptible_sleep(0.8, stop_event):
+            raise RuntimeError("Interrupted while opening robot stream")
     else:
         print(
             "[INFO] Using existing robot MJPEG stream (--robot-force).",
@@ -159,7 +210,7 @@ def open_yanshee_robot_camera(
     active, url = client.probe_mjpeg_active()
     if not url:
         if opened_by_us:
-            client.close_stream()
+            client.close_stream(timeout_s=ROBOT_HTTP_TIMEOUT_S)
         raise RuntimeError("Could not verify MJPEG URL on robot port 8000")
 
     print(f"[INFO] Robot camera stream URL: {url}", file=sys.stderr)
@@ -169,22 +220,29 @@ def open_yanshee_robot_camera(
         file=sys.stderr,
     )
 
-    cap = YansheeRobotCapture(url, client=client, opened_stream=opened_by_us)
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(f"VideoCapture could not open {url}")
+    cap = YansheeRobotCapture(
+        url,
+        client=client,
+        opened_stream=opened_by_us,
+        stop_event=stop_event,
+    )
 
     deadline = clock() + max(validate_reads * 0.15, 2.0) + settle_s
     ok_reads = 0
     usable = 0
     while clock() < deadline and ok_reads < validate_reads:
+        if stop_event is not None and stop_event.is_set():
+            cap.release()
+            raise RuntimeError("Interrupted during robot camera validation")
         ok, frame = cap.read()
         ok_reads += 1 if ok else 0
         if ok and frame is not None and frame_is_usable(frame):
             usable += 1
             if usable >= min_usable:
                 break
-        time.sleep(0.05)
+        if interruptible_sleep(0.05, stop_event):
+            cap.release()
+            raise RuntimeError("Interrupted during robot camera validation")
 
     if usable < min_usable:
         print(

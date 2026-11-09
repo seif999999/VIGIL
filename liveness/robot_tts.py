@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from session_shutdown import ROBOT_STEP_BUDGET_S
 from yanshee_http import (
     TTS_IDLE_TIMEOUT_S,
     TTS_POLL_INTERVAL_S,
@@ -39,8 +40,10 @@ class RobotTtsWorker:
         laptop_fallback: Callable[[str, bool], None],
         allow_laptop_fallback: bool = True,
         profiler_stage: Callable[[str], Any] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._client = YansheeHttpClient(robot_ip)
+        self._session_stop = stop_event
         self._laptop = laptop_fallback
         self._allow_laptop_fallback = bool(allow_laptop_fallback)
         self._profiler_stage = profiler_stage
@@ -67,14 +70,27 @@ class RobotTtsWorker:
         self._current_attempt = attempt_id
 
     def startup(self) -> bool:
+        ok, battery_detail = self._client.verify_battery_reachable()
+        if not ok:
+            print(
+                "[WARN] Robot TTS unreachable at startup; "
+                f"{battery_detail}; "
+                f"laptop fallback "
+                f"{'enabled' if self._allow_laptop_fallback else 'disabled'}",
+                file=__import__("sys").stderr,
+            )
+            self._fmt = None
+            self._reachable = False
+            return False
         self._fmt = detect_tts_format(self._client)
         self._reachable = self._fmt is not None
         if self._reachable:
             print(f"[INFO] Robot TTS format={self._fmt}", file=__import__("sys").stderr)
         else:
             print(
-                "[WARN] Robot TTS unreachable at startup; "
-                f"laptop fallback {'enabled' if self._allow_laptop_fallback else 'disabled'}",
+                "[WARN] Robot TTS format probe failed; "
+                f"laptop fallback "
+                f"{'enabled' if self._allow_laptop_fallback else 'disabled'}",
                 file=__import__("sys").stderr,
             )
         return self._reachable
@@ -113,16 +129,27 @@ class RobotTtsWorker:
             )
         )
         if blocking and done is not None:
-            if not done.wait(timeout=TTS_IDLE_TIMEOUT_S + 5.0):
+            deadline = time.monotonic() + TTS_IDLE_TIMEOUT_S + 2.0
+            while time.monotonic() < deadline:
+                if done.wait(timeout=0.2):
+                    break
+                if self._halt():
+                    break
+            else:
                 _log.warning("robot TTS blocking wait timed out: %r", text)
 
-    def shutdown(self, *, flush_s: float = 2.0) -> None:
-        deadline = time.monotonic() + flush_s
-        while time.monotonic() < deadline and not self._q.empty():
-            time.sleep(0.02)
+    def _halt(self) -> bool:
+        return self._stop.is_set() or (
+            self._session_stop is not None and self._session_stop.is_set()
+        )
+
+    def shutdown(self, *, budget_s: float = ROBOT_STEP_BUDGET_S) -> None:
         self._stop.set()
-        self._q.put(None)
-        self._thread.join(timeout=3.0)
+        try:
+            self._q.put_nowait(None)
+        except Exception:  # noqa: BLE001
+            pass
+        self._thread.join(timeout=budget_s)
         if self._pending_ts is not None:
             self._client.delete_tts()
 
@@ -160,6 +187,7 @@ class RobotTtsWorker:
                 ts,
                 timeout_s=TTS_IDLE_TIMEOUT_S,
                 poll_s=TTS_POLL_INTERVAL_S,
+                stop=self._session_stop,
             )
             self._pending_ts = None
             if not ok:
@@ -171,7 +199,7 @@ class RobotTtsWorker:
             job.done.set()
 
     def _run(self) -> None:
-        while not self._stop.is_set():
+        while not self._halt():
             try:
                 job = self._q.get(timeout=0.1)
             except queue.Empty:

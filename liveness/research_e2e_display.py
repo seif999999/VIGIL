@@ -45,6 +45,7 @@ class ResearchDisplayLoop:
         on_key: Callable[[int], None] | None = None,
         preview_closed_fn: Callable[[str], bool] | None = None,
         on_frame_shown: Callable[[], None] | None = None,
+        stop_event: Any | None = None,
     ) -> None:
         self._cap = cap
         self._window = window
@@ -53,6 +54,7 @@ class ResearchDisplayLoop:
         self._on_key = on_key
         self._preview_closed = preview_closed_fn
         self._on_frame_shown = on_frame_shown
+        self._session_stop = stop_event
         self._lock = threading.Lock()
         self._snap: HudSnapshot | None = None
         self._stop = threading.Event()
@@ -84,6 +86,9 @@ class ResearchDisplayLoop:
         import numpy as np
 
         while not self._stop.is_set():
+            if self._session_stop is not None and self._session_stop.is_set():
+                self._stop.set()
+                break
             if self._suspend.is_set():
                 time.sleep(0.01)
                 continue
