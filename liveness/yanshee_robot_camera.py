@@ -19,7 +19,11 @@ from yanshee_http import (
 )
 
 
-def _decode_jpeg_from_buffer(buf: bytearray) -> tuple[Any | None, bool]:
+def _decode_jpeg_from_buffer(
+    buf: bytearray,
+    *,
+    stop: threading.Event | None = None,
+) -> tuple[Any | None, bool]:
     start = buf.find(b"\xff\xd8")
     if start < 0:
         if len(buf) > 1_000_000:
@@ -30,6 +34,8 @@ def _decode_jpeg_from_buffer(buf: bytearray) -> tuple[Any | None, bool]:
         return None, False
     chunk = bytes(buf[start : end + 2])
     del buf[: end + 1]
+    if stop is not None and stop.is_set():
+        return None, False
     frame = cv2.imdecode(np.frombuffer(chunk, dtype=np.uint8), cv2.IMREAD_COLOR)
     return frame, frame is not None
 
@@ -75,7 +81,7 @@ class _MjpegReader:
                     if not chunk:
                         continue
                     buf.extend(chunk)
-                    frame, got = _decode_jpeg_from_buffer(buf)
+                    frame, got = _decode_jpeg_from_buffer(buf, stop=self._stop)
                     if got and frame is not None:
                         with self._lock:
                             self._frame = frame
@@ -183,7 +189,7 @@ def open_yanshee_robot_camera(
         client.require_battery_reachable()
     except RuntimeError as exc:
         raise RuntimeError(f"Yanshee API unreachable: {exc}") from exc
-    client.log_optional_get("devices/versions", "versions")
+    client.log_optional_get("devices/versions", "versions", params={"type": "soft"})
 
     active, existing_url = client.probe_mjpeg_active()
     opened_by_us = False

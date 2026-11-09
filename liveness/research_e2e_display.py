@@ -59,6 +59,9 @@ class ResearchDisplayLoop:
         self._snap: HudSnapshot | None = None
         self._stop = threading.Event()
         self._suspend = threading.Event()
+        self._ui_closed = False
+        self._ui_lock = threading.Lock()
+        self._ui_thread_id: int | None = None
         self._thread = threading.Thread(
             target=self._run, name="research-e2e-display", daemon=True
         )
@@ -68,7 +71,12 @@ class ResearchDisplayLoop:
 
     def stop(self) -> None:
         self._stop.set()
+        self._ui_closed = True
         self._thread.join(timeout=2.0)
+
+    @property
+    def ui_thread_id(self) -> int | None:
+        return self._ui_thread_id
 
     def suspend(self) -> None:
         self._suspend.set()
@@ -85,7 +93,12 @@ class ResearchDisplayLoop:
 
         import numpy as np
 
-        while not self._stop.is_set():
+        from session_shutdown import opencv_ui_is_closed
+
+        self._ui_thread_id = threading.get_ident()
+        while not self._stop.is_set() and not self._ui_closed:
+            if opencv_ui_is_closed():
+                break
             if self._session_stop is not None and self._session_stop.is_set():
                 self._stop.set()
                 break
@@ -135,10 +148,15 @@ class ResearchDisplayLoop:
                         camera_state=snap.camera_state,
                         debug=snap.debug,
                     )
-            cv2.imshow(self._window, display)
-            if self._on_frame_shown is not None:
-                self._on_frame_shown()
-            key = self._poll_key(1)
+            if self._ui_closed or opencv_ui_is_closed():
+                break
+            with self._ui_lock:
+                if self._ui_closed or opencv_ui_is_closed():
+                    break
+                cv2.imshow(self._window, display)
+                if self._on_frame_shown is not None:
+                    self._on_frame_shown()
+                key = self._poll_key(1)
             if self._on_key is not None and key != -1:
                 self._on_key(key)
             if self._preview_closed is not None and self._preview_closed(self._window):

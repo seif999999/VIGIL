@@ -5,6 +5,8 @@ from __future__ import annotations
 import signal
 import subprocess
 import sys
+
+import numpy as np
 import threading
 import time
 import unittest
@@ -15,8 +17,12 @@ from live_runtime import InterruptFlag
 from session_shutdown import (
     WATCHDOG_EXIT_S,
     SessionShutdown,
+    destroy_opencv_windows,
     install_stack_diagnostics,
     interruptible_sleep,
+    opencv_ui_is_closed,
+    windows_console_handler_installed,
+    _install_windows_console_handler,
 )
 from yanshee_robot_camera import _MjpegReader
 
@@ -50,7 +56,57 @@ class MjpegStopTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0, "stop on hung MJPEG must not block past 4s")
 
 
+class DisplayThreadSafetyTests(unittest.TestCase):
+    def test_display_imshow_single_thread(self) -> None:
+        import session_shutdown as ss
+
+        ss._OPENCV_UI_CLOSED = False
+        ids: list[int] = []
+
+        class Cap:
+            def read(self):
+                return True, np.zeros((8, 8, 3), dtype=np.uint8)
+
+        import research_e2e_display as disp_mod
+
+        def track_imshow(*_a, **_k):
+            ids.append(threading.get_ident())
+
+        with (
+            patch("cv2.imshow", side_effect=track_imshow),
+            patch("cv2.waitKey", return_value=-1),
+            patch("cv2.getWindowProperty", return_value=1.0),
+        ):
+            loop = disp_mod.ResearchDisplayLoop(
+                cap=Cap(),
+                window="t",
+                draw_hud_fn=lambda *_a, **_k: None,
+                poll_key_fn=lambda _m: -1,
+            )
+            loop.start()
+            time.sleep(0.12)
+            loop.stop()
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(len(set(ids)), 1)
+        self.assertEqual(ids[0], loop.ui_thread_id)
+
+    def test_destroy_sets_opencv_closed_flag(self) -> None:
+        import session_shutdown as ss
+
+        ss._OPENCV_UI_CLOSED = False
+        destroy_opencv_windows()
+        self.assertTrue(opencv_ui_is_closed())
+
+
 class SessionShutdownTests(unittest.TestCase):
+    def test_windows_handler_ref_kept(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        interrupt = InterruptFlag()
+        shutdown = SessionShutdown(interrupt)
+        self.assertTrue(_install_windows_console_handler(shutdown))
+        self.assertTrue(windows_console_handler_installed())
+
     def test_unreachable_robot_cleanup_bounded(self) -> None:
         from yanshee_http import YansheeHttpClient
         from yanshee_robot_camera import YansheeRobotCapture

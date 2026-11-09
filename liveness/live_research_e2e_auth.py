@@ -128,7 +128,14 @@ from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_
 from research_e2e_perf import LatestFrameReader, SessionProfiler
 from robot_tts import RobotTtsWorker
 from robot_voice import RobotVoiceController
-from session_shutdown import ROBOT_STEP_BUDGET_S, SessionShutdown, install_stack_diagnostics
+from session_shutdown import (
+    ROBOT_STEP_BUDGET_S,
+    SessionShutdown,
+    destroy_opencv_windows,
+    install_crash_trace_logging,
+    install_stack_diagnostics,
+    opencv_ui_is_closed,
+)
 from yanshee_http import YansheeHttpClient
 from yanshee_neck_center import YansheeNeckCenter
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
@@ -851,6 +858,13 @@ def run_session(
 ) -> int:
     shutdown = shutdown or SessionShutdown(interrupt)
     setattr(args, "_session_stop", shutdown.stop_event)
+    use_display_thread = not bool(getattr(args, "no_display_thread", False))
+    console_handler_on = not bool(getattr(args, "no_console_handler", False))
+    print(
+        f"[INFO] Session flags: console_handler={'on' if console_handler_on else 'off'} "
+        f"display_thread={'on' if use_display_thread else 'off'}",
+        file=sys.stderr,
+    )
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
@@ -1127,24 +1141,54 @@ def run_session(
         *,
         frame_ok: bool,
         perf_now: float | None = None,
+        frame: np.ndarray | None = None,
     ) -> None:
-        if display_loop is None:
-            return
-        display_loop.publish(
-            HudSnapshot(
-                attempt=attempt,
-                pad_buf=pad_buf,
-                perf_now=perf_now if perf_now is not None else time.perf_counter(),
-                face_decision=face_decision,
-                face_count=face_count,
-                live_distance=live_distance,
-                live_recognized=live_recognized,
-                live_matched_name=live_matched_name,
-                box_xyxy=box_xyxy,
-                camera_state=camera_state if frame_ok else "waiting_for_frames",
-                debug=debug,
-            )
+        snap = HudSnapshot(
+            attempt=attempt,
+            pad_buf=pad_buf,
+            perf_now=perf_now if perf_now is not None else time.perf_counter(),
+            face_decision=face_decision,
+            face_count=face_count,
+            live_distance=live_distance,
+            live_recognized=live_recognized,
+            live_matched_name=live_matched_name,
+            box_xyxy=box_xyxy,
+            camera_state=camera_state if frame_ok else "waiting_for_frames",
+            debug=debug,
         )
+        if display_loop is not None:
+            display_loop.publish(snap)
+            return
+        if opencv_ui_is_closed():
+            return
+        if not frame_ok or frame is None:
+            display = np.zeros((480, 640, 3), dtype=np.uint8)
+        else:
+            display = frame.copy()
+            if snap.box_xyxy is not None:
+                x1, y1, x2, y2 = snap.box_xyxy
+                color = (80, 220, 80) if snap.live_recognized else (80, 80, 240)
+                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+        _draw_hud_for_display(
+            display,
+            attempt=snap.attempt,
+            pad_buf=snap.pad_buf,
+            perf_now=snap.perf_now,
+            face_decision=snap.face_decision,
+            face_count=snap.face_count,
+            live_distance=snap.live_distance,
+            live_recognized=snap.live_recognized,
+            live_matched_name=snap.live_matched_name,
+            camera_state=snap.camera_state,
+            debug=snap.debug,
+        )
+        cv2.imshow(WINDOW, display)
+        profiler.note_display_frame()
+        key = poll_key_code(1)
+        if key != -1:
+            _handle_session_key(key)
+        if shutdown.window_closed_requests_quit(WINDOW, preview_window_closed(WINDOW)):
+            return
 
     def _on_display_frame() -> None:
         profiler.note_display_frame()
@@ -1152,17 +1196,18 @@ def run_session(
     def _draw_hud_for_display(frame: np.ndarray, **kwargs: Any) -> None:
         _draw_hud(frame, gallery_empty=gallery_empty, **kwargs)
 
-    display_loop = ResearchDisplayLoop(
-        cap=cap,
-        window=WINDOW,
-        draw_hud_fn=_draw_hud_for_display,
-        poll_key_fn=poll_key_code,
-        on_key=_handle_session_key,
-        preview_closed_fn=preview_window_closed,
-        on_frame_shown=_on_display_frame,
-        stop_event=shutdown.stop_event,
-    )
-    display_loop.start()
+    if use_display_thread:
+        display_loop = ResearchDisplayLoop(
+            cap=cap,
+            window=WINDOW,
+            draw_hud_fn=_draw_hud_for_display,
+            poll_key_fn=poll_key_code,
+            on_key=_handle_session_key,
+            preview_closed_fn=preview_window_closed,
+            on_frame_shown=_on_display_frame,
+            stop_event=shutdown.stop_event,
+        )
+        display_loop.start()
 
     def _register_shutdown_cleanups() -> None:
         def _flush_telemetry() -> None:
@@ -1187,7 +1232,7 @@ def run_session(
                 display_loop.stop()
 
         shutdown.register("display_loop", _stop_display)
-        shutdown.register("opencv_windows", lambda: cv2.destroyAllWindows())
+        shutdown.register("opencv_windows", destroy_opencv_windows)
 
         def _robot_voice() -> None:
             if robot_voice is not None:
@@ -1304,7 +1349,10 @@ def run_session(
             ):
                 tele.ensure_finished(attempt)  # logs/sends once per attempt
                 ok, frame = cap.read()
-                _publish_hud(frame_ok=ok and frame is not None)
+                _publish_hud(
+                    frame_ok=ok and frame is not None,
+                    frame=frame if ok else None,
+                )
                 if shutdown.window_closed_requests_quit(
                     WINDOW, preview_window_closed(WINDOW)
                 ):
@@ -1425,7 +1473,7 @@ def run_session(
                 ok, frame = cap.read()
             if not ok or frame is None or not frame_is_usable(frame):
                 camera_state = "waiting_for_frames"
-                _publish_hud(frame_ok=False)
+                _publish_hud(frame_ok=False, frame=frame if ok else None)
             else:
                 camera_state = "frames_ok"
                 attempt.frame_seq += 1
@@ -1936,7 +1984,7 @@ def run_session(
                                 )
 
                 with profiler.stage("hud_imshow"):
-                    _publish_hud(frame_ok=True, perf_now=now)
+                    _publish_hud(frame_ok=True, perf_now=now, frame=frame)
 
             if interrupt.is_set:
                 break
@@ -2193,10 +2241,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(default), only on C key, or every FaceNet eval (noisy)."
         ),
     )
+    p.add_argument(
+        "--no-console-handler",
+        action="store_true",
+        help="Do not install Windows SetConsoleCtrlHandler (debug native crashes)",
+    )
+    p.add_argument(
+        "--no-display-thread",
+        action="store_true",
+        help="Draw HUD on main thread instead of research-e2e-display worker",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_crash_trace_logging()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if handle_live_clear_cli(args):
@@ -2204,7 +2263,8 @@ def main(argv: list[str] | None = None) -> int:
     interrupt = InterruptFlag()
     shutdown = SessionShutdown(interrupt)
     install_stack_diagnostics(interrupt)
-    shutdown.install_windows_console_handler()
+    if not getattr(args, "no_console_handler", False):
+        shutdown.install_windows_console_handler()
     code = 0
 
     def _run() -> None:
