@@ -129,6 +129,7 @@ from research_e2e_perf import LatestFrameReader, SessionProfiler
 from robot_tts import RobotTtsWorker
 from robot_voice import RobotVoiceController
 from yanshee_http import YansheeHttpClient
+from yanshee_neck_center import YansheeNeckCenter
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
 from webots_preview_sender import DEFAULT_PREVIEW_PORT, WebotsPreviewSender
@@ -592,6 +593,12 @@ def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> Non
         f"-> COLLECTING_PAD window=#{attempt.window_index}"
     )
     if tele is not None:
+        nc = getattr(attempt, "neck_center", None)
+        if nc is not None:
+            nc.before_attempt_start(
+                attempt,
+                telemetry_hold=bool(getattr(tele, "_event_hold", False)),
+            )
         tele.start(attempt)
 
 
@@ -1019,6 +1026,7 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
 
     pad_buf = FrozenPadWindowBuffer()
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    attempt.neck_center = YansheeNeckCenter.maybe_create(args)
     if robot_voice is not None:
         set_robot_speech_backend(
             lambda text, blocking=False: robot_voice.user_speak(
@@ -1050,7 +1058,6 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         attempt.log(
             f"webots sender -> {sender.host}:{sender.port} (non-blocking, drop on failure)"
         )
-    tele.start(attempt)
     capture_once = False
     post_c1_recenter: PostC1RecenterTracker | None = None
 
@@ -1076,6 +1083,10 @@ def run_session(args: argparse.Namespace, interrupt: InterruptFlag) -> int:
         else f"index={args.camera}"
     )
     print(f"[INFO] Camera opened {cam_label} capture={backend_name}")
+    neck_center: YansheeNeckCenter | None = getattr(attempt, "neck_center", None)
+    if neck_center is not None:
+        neck_center.before_attempt_start(attempt, telemetry_hold=False)
+    tele.start(attempt)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     preview = None  # optional robot-display preview (off by default)
     if getattr(args, "webots_preview", False):
@@ -1960,6 +1971,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-laptop-fallback",
         action="store_true",
         help="With --robot-voice: do not fall back to laptop TTS on failure",
+    )
+    p.add_argument(
+        "--robot-neck-center",
+        type=int,
+        default=90,
+        help="Target NeckLR when --camera robot (default 90, clamped 45..135)",
+    )
+    p.add_argument(
+        "--no-robot-center-head",
+        action="store_true",
+        help="Disable automatic NeckLR centering at each attempt start",
     )
     p.add_argument(
         "--profile",

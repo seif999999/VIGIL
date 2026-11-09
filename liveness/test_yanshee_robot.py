@@ -29,7 +29,8 @@ from robot_voice import (
     speech_display_name,
 )
 from session_camera import open_session_camera
-from yanshee_http import YansheeHttpClient
+from yanshee_http import YansheeHttpClient, detect_tts_format
+from yanshee_neck_center import DEFAULT_NECK_CENTER, center_neck, read_neck_lr
 from yanshee_robot_camera import YansheeRobotCapture
 
 
@@ -57,6 +58,22 @@ class _FakeRobotState:
     stream_open = False
     tts = _FakeTtsState()
     volume = 55
+    battery_ok = True
+    battery_percent = 99
+    neck_lr = 95
+    motion_state = "idle"
+    servo_read_ok = True
+
+    def __init__(self) -> None:
+        self.stream_open = False
+        self.tts = _FakeTtsState()
+        self.volume = 55
+        self.battery_ok = True
+        self.battery_percent = 99
+        self.neck_lr = 95
+        self.motion_state = "idle"
+        self.servo_read_ok = True
+        self.servo_puts: list[dict[str, Any]] = []
 
 
 class FakeYansheeHandler(BaseHTTPRequestHandler):
@@ -74,10 +91,31 @@ class FakeYansheeHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
         if self.path.startswith("/v1/devices/versions"):
-            self._json(200, {"ok": True})
+            self._json(400, {"code": 1, "msg": "GET not supported on this robot"})
+            return
+        if self.path.startswith("/v1/devices/battery"):
+            if state.battery_ok:
+                self._json(
+                    200,
+                    {"code": 0, "percent": int(state.battery_percent)},
+                )
+            else:
+                self.send_error(404)
+            return
+        if self.path.startswith("/v1/servos/angles"):
+            if not state.servo_read_ok:
+                self.send_error(404)
+                return
+            self._json(200, {"data": {"NeckLR": int(state.neck_lr)}})
+            return
+        if self.path.startswith("/v1/servos/mode"):
+            self._json(200, {"status": state.motion_state})
             return
         if self.path.startswith("/v1/devices/volume"):
             self._json(200, {"volume": state.volume})
+            return
+        if self.path.startswith("/v1/visions/streams"):
+            self.send_error(405)
             return
         if self.path.startswith("/v1/voice/tts"):
             q = self.path.split("timestamp=", 1)
@@ -89,6 +127,20 @@ class FakeYansheeHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         state: _FakeRobotState = self.server.state  # type: ignore[attr-defined]
         body = self._read_json()
+        if self.path.startswith("/v1/servos/angles") and isinstance(body, dict):
+            angles = body.get("angles") or {}
+            state.servo_puts.append(dict(body))
+            if "NeckLR" in angles:
+                state.neck_lr = int(angles["NeckLR"])
+            self._json(200, {"ok": True})
+            return
+        if self.path.startswith("/v1/servos/mode") and isinstance(body, dict):
+            if str(body.get("mode", "")).lower() == "program":
+                self.send_error(403)
+                return
+            state.motion_state = str(body.get("mode", "idle"))
+            self._json(200, {"ok": True})
+            return
         if self.path.startswith("/v1/voice/tts") and isinstance(body, dict):
             state.tts.put(body)
             self._json(200, {"ok": True})
@@ -138,6 +190,12 @@ class FakeMjpegHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:  # noqa: N802
+        api_state: _FakeRobotState | None = getattr(
+            self.server, "api_state", None
+        )  # type: ignore[attr-defined]
+        if api_state is not None and not api_state.stream_open:
+            self.send_error(404)
+            return
         if not self.path.endswith("stream.mjpg"):
             self.send_error(404)
             return
@@ -163,6 +221,7 @@ class FakeYansheeServers:
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeYansheeHandler)
         self.api.state = self.state  # type: ignore[attr-defined]
         self.mjpeg = ThreadingHTTPServer(("127.0.0.1", 0), FakeMjpegHandler)
+        self.mjpeg.api_state = self.state  # type: ignore[attr-defined]
         self._threads: list[threading.Thread] = []
 
     @property
@@ -258,6 +317,7 @@ class RobotTtsSequencingTests(unittest.TestCase):
                 )
                 worker._fmt = "simple"
                 worker._reachable = True
+                srv.state.tts.puts.clear()
                 worker.set_attempt_id("a1")
                 worker.speak("old", blocking=False, attempt_id="a0")
                 worker.set_attempt_id("a2")
@@ -298,10 +358,112 @@ class RobotVoiceMappingTests(unittest.TestCase):
         self.assertEqual(spoken, ["hello"])
 
 
+class RobotReachabilityTests(unittest.TestCase):
+    def test_battery_check_ignores_versions_400(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                self.assertFalse(client._session.trust_env)
+                data = client.require_battery_reachable()
+                self.assertEqual(data.get("code"), 0)
+
+    def test_unreachable_battery_error_is_explicit(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.battery_ok = False
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                with self.assertRaises(RuntimeError) as ctx:
+                    client.require_battery_reachable()
+                msg = str(ctx.exception)
+                self.assertIn("devices/battery", msg)
+                self.assertIn("status=", msg)
+
+    def test_tts_detect_with_versions_400(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                fmt = detect_tts_format(client)
+                self.assertIn(fmt, ("simple", "wrapped"))
+
+    def test_runner_camera_startup_with_partial_api(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+            frame = np.random.default_rng(2).integers(30, 200, (120, 160, 3), dtype=np.uint8)
+            fake_cap = MagicMock()
+            fake_cap.isOpened.return_value = True
+            fake_cap.read.side_effect = [(True, frame)] * 5
+            with patches[0], patches[1], patch("cv2.VideoCapture", return_value=fake_cap):
+                args = SimpleNamespace(
+                    camera="robot",
+                    robot_ip="127.0.0.1",
+                    robot_resolution="640x480",
+                    robot_force=False,
+                )
+                cap = open_session_camera(args)
+                worker = RobotTtsWorker(
+                    "127.0.0.1",
+                    laptop_fallback=lambda t, b: None,
+                    allow_laptop_fallback=False,
+                )
+                self.assertTrue(worker.startup())
+                cap.release()
+                worker.shutdown()
+
+
+class NeckCenterTests(unittest.TestCase):
+    def test_already_centered_no_put(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.neck_lr = DEFAULT_NECK_CENTER
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                client.require_battery_reachable()
+                center_neck(client, target=DEFAULT_NECK_CENTER, settle_s=0)
+                self.assertEqual(srv.state.servo_puts, [])
+
+    def test_off_center_one_put(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.neck_lr = 110
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                center_neck(client, target=90, settle_s=0)
+                self.assertEqual(len(srv.state.servo_puts), 1)
+                angles = srv.state.servo_puts[0]["angles"]
+                self.assertEqual(list(angles.keys()), ["NeckLR"])
+                self.assertGreaterEqual(srv.state.servo_puts[0]["runtime"], 800)
+
+    def test_low_battery_skips(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.battery_percent = 20
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                out = center_neck(client, target=90, settle_s=0)
+                self.assertTrue(out["skipped"])
+                self.assertEqual(srv.state.servo_puts, [])
+
+    def test_read_failure_continues(self) -> None:
+        with FakeYansheeServers() as srv:
+            srv.state.servo_read_ok = False
+            patches = _patch_robot_hosts(srv)
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                angle, err = read_neck_lr(client)
+                self.assertIsNone(angle)
+                self.assertIsNotNone(err)
+                out = center_neck(client, target=90, settle_s=0)
+                self.assertTrue(out["skipped"])
+                self.assertEqual(srv.state.servo_puts, [])
+
+
 class RobotCameraTests(unittest.TestCase):
     def test_refuse_existing_stream_without_force(self) -> None:
         with FakeYansheeServers() as srv:
-            srv.state.stream_open = True
+            srv.state.stream_open = True  # another user's open stream
             patches = _patch_robot_hosts(srv)
             with patches[0], patches[1]:
                 client = YansheeHttpClient("127.0.0.1")
