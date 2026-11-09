@@ -123,7 +123,11 @@ from research_facenet_diag import (
 from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
 from attempt_telemetry import AttemptTelemetry
 from research_console import e2e_print
-from research_e2e_display import HudSnapshot, ResearchDisplayLoop
+from research_e2e_display import (
+    DisplayHangWatchdog,
+    HudSnapshot,
+    ResearchDisplayLoop,
+)
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
 from research_e2e_perf import LatestFrameReader, SessionProfiler
 from robot_tts import RobotTtsWorker
@@ -858,7 +862,7 @@ def run_session(
 ) -> int:
     shutdown = shutdown or SessionShutdown(interrupt)
     setattr(args, "_session_stop", shutdown.stop_event)
-    use_display_thread = not bool(getattr(args, "no_display_thread", False))
+    use_display_thread = bool(getattr(args, "display_thread", False))
     console_handler_on = not bool(getattr(args, "no_console_handler", False))
     print(
         f"[INFO] Session flags: console_handler={'on' if console_handler_on else 'off'} "
@@ -1007,6 +1011,7 @@ def run_session(
             worker,
             detail=str(getattr(args, "robot_voice_detail", "minimal")),
         )
+        robot_voice.set_gallery_empty(gallery_empty)
         vol = getattr(args, "robot_volume", None)
         if vol is not None:
             robot_vol_restore = robot_http.get_volume()
@@ -1123,6 +1128,7 @@ def run_session(
             f"webots preview -> {preview.host}:{preview.port} (~5 fps, drop on failure)"
         )
     display_loop: ResearchDisplayLoop | None = None
+    display_watchdog: DisplayHangWatchdog | None = None
 
     def _handle_session_key(key: int) -> None:
         nonlocal debug, capture_once
@@ -1197,6 +1203,8 @@ def run_session(
         _draw_hud(frame, gallery_empty=gallery_empty, **kwargs)
 
     if use_display_thread:
+        display_watchdog = DisplayHangWatchdog()
+        display_watchdog.start()
         display_loop = ResearchDisplayLoop(
             cap=cap,
             window=WINDOW,
@@ -1206,6 +1214,7 @@ def run_session(
             preview_closed_fn=preview_window_closed,
             on_frame_shown=_on_display_frame,
             stop_event=shutdown.stop_event,
+            hang_watchdog=display_watchdog,
         )
         display_loop.start()
 
@@ -1331,6 +1340,8 @@ def run_session(
             identities = db.get("identities") or {}
             n_emb = sum(identity_embedding_count(db, i) for i in identities)
             gallery_empty = n_emb <= 0
+            if robot_voice is not None:
+                robot_voice.set_gallery_empty(gallery_empty)
             e2e_print(
                 f"[INFO] Gallery refreshed after live enroll "
                 f"(identities={len(identities)})"
@@ -2247,9 +2258,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Do not install Windows SetConsoleCtrlHandler (debug native crashes)",
     )
     p.add_argument(
-        "--no-display-thread",
+        "--display-thread",
         action="store_true",
-        help="Draw HUD on main thread instead of research-e2e-display worker",
+        help="Draw HUD on a background display thread (default: main thread)",
     )
     return p
 
