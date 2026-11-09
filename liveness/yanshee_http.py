@@ -43,6 +43,28 @@ def make_robot_session() -> requests.Session:
     return sess
 
 
+_BATTERY_PERCENT_KEYS = ("percent", "level", "capacity", "value")
+_VERSIONS_OPTIONAL_PROBE_DONE = False
+
+
+def parse_battery_percent_json(data: Any) -> float | None:
+    """Extract battery %% from Yanshee JSON (top-level or nested ``data``)."""
+    if isinstance(data, (int, float)):
+        return float(data)
+    if not isinstance(data, dict):
+        return None
+    blocks: list[dict[str, Any]] = [data]
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        blocks.insert(0, inner)
+    for block in blocks:
+        for key in _BATTERY_PERCENT_KEYS:
+            val = block.get(key)
+            if isinstance(val, (int, float)):
+                return float(val)
+    return None
+
+
 def _safe_json_text(raw: bytes) -> Any:
     if not raw:
         return None
@@ -150,17 +172,38 @@ class YansheeHttpClient:
         except RuntimeError as exc:
             return False, str(exc)
 
-    def log_optional_get(self, path: str, label: str) -> None:
+    def log_optional_get(
+        self,
+        path: str,
+        label: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> None:
         """Non-fatal probe (versions, volume, etc.)."""
-        resp, err = self.request_ex("GET", path, timeout=REACHABILITY_TIMEOUT_S)
+        global _VERSIONS_OPTIONAL_PROBE_DONE
+        if path.rstrip("/").endswith("devices/versions"):
+            if _VERSIONS_OPTIONAL_PROBE_DONE:
+                return
+            _VERSIONS_OPTIONAL_PROBE_DONE = True
+            if params is None:
+                params = {"type": "soft"}
+        resp, err = self.request_ex(
+            "GET",
+            path,
+            timeout=REACHABILITY_TIMEOUT_S,
+            params=params,
+        )
         url = self.url_for(path)
         if err is not None:
-            print(f"[WARN] Robot {label} optional GET failed: {err}", file=sys.stderr)
+            print(
+                f"[DEBUG] Robot {label} optional GET: {err}",
+                file=sys.stderr,
+            )
             return
         assert resp is not None
         if not resp.ok:
             print(
-                f"[WARN] Robot {label} optional GET failed: "
+                f"[DEBUG] Robot {label} optional GET: "
                 f"{format_request_failure(url, resp=resp)}",
                 file=sys.stderr,
             )
@@ -317,7 +360,7 @@ def detect_tts_format(client: YansheeHttpClient) -> TtsFormat | None:
             file=sys.stderr,
         )
         return None
-    client.log_optional_get("devices/versions", "versions")
+    client.log_optional_get("devices/versions", "versions", params={"type": "soft"})
     stamp = int(time.time() * 1000)
     for fmt, put_fn in (
         ("simple", client.put_tts_simple),

@@ -119,10 +119,11 @@ def check_reachability(state: ProbeState) -> bool:
         bat = _parse_json(bat_resp)
         block["battery"] = bat
         if isinstance(bat, dict):
-            for key in ("percent", "level", "capacity", "value"):
-                if key in bat and isinstance(bat[key], (int, float)):
-                    block["battery_percent"] = float(bat[key])
-                    break
+            from yanshee_http import parse_battery_percent_json
+
+            pct = parse_battery_percent_json(bat)
+            if pct is not None:
+                block["battery_percent"] = pct
         elif isinstance(bat, (int, float)):
             block["battery_percent"] = float(bat)
 

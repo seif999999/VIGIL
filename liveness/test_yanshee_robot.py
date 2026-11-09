@@ -30,7 +30,8 @@ from robot_voice import (
     speech_display_name,
 )
 from session_camera import open_session_camera
-from yanshee_http import YansheeHttpClient, detect_tts_format
+from yanshee_http import YansheeHttpClient, detect_tts_format, parse_battery_percent_json
+from yanshee_neck_center import battery_percent
 from yanshee_neck_center import DEFAULT_NECK_CENTER, center_neck, read_neck_lr
 from yanshee_robot_camera import YansheeRobotCapture
 
@@ -428,6 +429,53 @@ class RobotReachabilityTests(unittest.TestCase):
 
 
 class NeckCenterTests(unittest.TestCase):
+    def test_battery_percent_nested_data_field(self) -> None:
+        body = {
+            "code": 0,
+            "data": {"charging": 0, "percent": 93, "voltage": 8071},
+            "msg": "success",
+        }
+        self.assertEqual(parse_battery_percent_json(body), 93.0)
+
+    def test_battery_percent_from_live_robot_body(self) -> None:
+        """Exact 192.168.1.10 response shape from field run."""
+        raw = (
+            '{"code":0,"data":{"charging":0,"percent":93,"voltage":8071},"msg":"success"}'
+        )
+        import json
+
+        data = json.loads(raw)
+        self.assertEqual(parse_battery_percent_json(data), 93.0)
+
+    def test_battery_get_nested_body(self) -> None:
+        with FakeYansheeServers() as srv:
+            patches = _patch_robot_hosts(srv)
+
+            def _bat(_self, _method, _path, **_kwargs):
+                from types import SimpleNamespace
+
+                payload = (
+                    b'{"code":0,"data":{"charging":0,"percent":93,'
+                    b'"voltage":8071},"msg":"success"}'
+                )
+                return (
+                    SimpleNamespace(
+                        ok=True,
+                        status_code=200,
+                        content=payload,
+                    ),
+                    None,
+                )
+
+            with patches[0], patches[1]:
+                client = YansheeHttpClient("127.0.0.1")
+                client.request_ex = (  # type: ignore[method-assign]
+                    lambda method, path, **kwargs: _bat(client, method, path, **kwargs)
+                )
+                pct, err = battery_percent(client)
+                self.assertEqual(pct, 93.0)
+                self.assertIsNone(err)
+
     def test_already_centered_no_put(self) -> None:
         with FakeYansheeServers() as srv:
             srv.state.neck_lr = DEFAULT_NECK_CENTER

@@ -11,7 +11,11 @@ from typing import Any
 
 from session_camera import is_robot_camera, require_robot_ip
 from session_shutdown import interruptible_sleep
-from yanshee_http import YansheeHttpClient, format_request_failure
+from yanshee_http import (
+    YansheeHttpClient,
+    format_request_failure,
+    parse_battery_percent_json,
+)
 
 NECK_SERVO = "NeckLR"
 NECK_ANGLE_MIN = 45
@@ -112,11 +116,19 @@ def battery_percent(client: YansheeHttpClient) -> tuple[float | None, str | None
 
     data = _safe_json_text(resp.content)
     if isinstance(data, dict) and data.get("code") == 0:
-        for key in ("percent", "level", "capacity", "value"):
-            if key in data and isinstance(data[key], (int, float)):
-                return float(data[key]), None
+        pct = parse_battery_percent_json(data)
+        if pct is not None:
+            return pct, None
     body = resp.content.decode("utf-8", errors="replace")[:200]
     return None, f"url={url} status={resp.status_code} body={body!r}"
+
+
+def _head_log(current: int | None, target: int, action: str) -> None:
+    cur = "?" if current is None else str(int(current))
+    print(
+        f"[HEAD] current={cur} target={int(target)} action={action}",
+        file=sys.stderr,
+    )
 
 
 def put_neck_lr(
@@ -195,6 +207,7 @@ def center_neck(
         out["skipped"] = True
         out["skip_reason"] = f"battery={pct:.0f}%<{min_battery_pct:.0f}%"
         print(f"[WARN] Neck center skipped: {out['skip_reason']}", file=sys.stderr)
+        _head_log(None, tgt, f"skipped({out['skip_reason']})")
         return out
     if bat_err is not None:
         print(f"[WARN] Neck center battery read failed: {bat_err}", file=sys.stderr)
@@ -205,9 +218,11 @@ def center_neck(
         out["skipped"] = True
         out["skip_reason"] = f"read_failed: {read_err}"
         print(f"[WARN] Neck center skipped: {read_err}", file=sys.stderr)
+        _head_log(None, tgt, f"skipped({out['skip_reason']})")
         return out
     if before is not None and abs(before - tgt) <= NECK_TOLERANCE_DEG:
         out["after"] = before
+        _head_log(before, tgt, "already_centered")
         return out
 
     if skip_if_busy:
@@ -217,6 +232,7 @@ def center_neck(
             out["skipped"] = True
             out["skip_reason"] = f"motion_running ({why})"
             print(f"[WARN] Neck center skipped: {out['skip_reason']}", file=sys.stderr)
+            _head_log(before, tgt, f"skipped({out['skip_reason']})")
             return out
 
     ok, put_err = put_neck_lr(client, tgt, runtime_ms=runtime_ms)
@@ -224,6 +240,7 @@ def center_neck(
         out["skipped"] = True
         out["skip_reason"] = put_err or "put_failed"
         print(f"[WARN] Neck center PUT failed: {out['skip_reason']}", file=sys.stderr)
+        _head_log(before, tgt, f"skipped({out['skip_reason']})")
         return out
 
     reached, after, wait_err = wait_neck_reached(client, tgt, stop=stop)
@@ -234,6 +251,7 @@ def center_neck(
         out["wait_note"] = wait_err
     if settle_s > 0:
         interruptible_sleep(settle_s, stop)
+    _head_log(after if after is not None else before, tgt, "moved")
     return out
 
 
