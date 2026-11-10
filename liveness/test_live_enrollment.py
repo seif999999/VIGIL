@@ -22,12 +22,14 @@ from facenet_identity import (
 )
 from fasnet_liveness import FasNetClass, FasNetResult
 from live_enrollment import (
-    ENROLL_PHRASE_SUCCESS,
+    ENROLL_PHRASE_START,
+    LIVE_ENROLL_MIN_SAMPLE_SPACING_S,
     LIVE_ENROLL_TARGET_COUNT,
     EnrollSpeechSequencer,
     LiveEnrollmentCapture,
     clear_all_live,
     clear_live_identity,
+    enroll_success_line,
     face_too_small_for_enroll,
     frame_pad_state_real,
     merge_enrollment_galleries,
@@ -36,6 +38,7 @@ from live_enrollment import (
     run_live_enroll_loop,
     save_live_identity_embeddings,
 )
+from research_e2e_perf import LatestFrameReader, read_fresh_frame as _read_fresh_frame
 from live_runtime import InterruptFlag
 from research_facenet_evidence import match_to_low_norm_gallery_is_invalid
 
@@ -134,23 +137,32 @@ class LiveCaptureTests(unittest.TestCase):
         self.assertIn("low_norm", cap.last_reject)
 
     @patch("live_enrollment.embed_with_scrfd_align")
-    def test_duplicate_frame_rejected(self, mock_embed: MagicMock) -> None:
+    def test_same_image_embedding_guard(self, mock_embed: MagicMock) -> None:
         emb = np.random.randn(128).astype(np.float64)
         emb = (emb / np.linalg.norm(emb) * 8.0).tolist()
         mock_embed.return_value = (emb, SimpleNamespace(aligned_bgr=self.frame), 1.0, None)
         cap = LiveEnrollmentCapture(identity="Alice", target_count=2)
         det = _fake_det()
+        t0 = 1000.0
         self.assertTrue(
             cap.try_add_frame(
-                self.frame, det=det, fas=_real_fas(), onnx_fwd=self.onnx
+                self.frame,
+                det=det,
+                fas=_real_fas(),
+                onnx_fwd=self.onnx,
+                now=t0,
             )
         )
         self.assertFalse(
             cap.try_add_frame(
-                self.frame, det=det, fas=_real_fas(), onnx_fwd=self.onnx
+                self.frame,
+                det=det,
+                fas=_real_fas(),
+                onnx_fwd=self.onnx,
+                now=t0 + LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.05,
             )
         )
-        self.assertEqual(cap.last_reject, "duplicate_frame")
+        self.assertIn("same_image", cap.last_reject)
 
     @patch("live_enrollment.embed_with_scrfd_align")
     def test_partial_not_saved(self, mock_embed: MagicMock) -> None:
@@ -195,7 +207,13 @@ class LiveCaptureTests(unittest.TestCase):
         det = _fake_det()
         for i in range(LIVE_ENROLL_TARGET_COUNT):
             f = np.full_like(self.frame, i, dtype=np.uint8)
-            cap.try_add_frame(f, det=det, fas=_real_fas(), onnx_fwd=self.onnx)
+            cap.try_add_frame(
+                f,
+                det=det,
+                fas=_real_fas(),
+                onnx_fwd=self.onnx,
+                now=float(i) * (LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.05),
+            )
         self.assertTrue(cap.finish_ok())
         save_live_identity_embeddings("NewPerson", cap.embeddings, path=live_path)
         self.assertEqual(base_path.read_bytes(), before)
@@ -417,7 +435,131 @@ class VoiceEnrollTests(unittest.TestCase):
                 clock=lambda: t[0],
             )
         self.assertTrue(ok)
-        self.assertIn(ENROLL_PHRASE_SUCCESS, spoken)
+        self.assertIn(enroll_success_line("user_1"), spoken)
+
+
+class DupCameraEnrollTests(unittest.TestCase):
+    @patch("live_enrollment.embed_with_scrfd_align")
+    def test_dup_camera_reaches_15_within_8s(self, mock_embed: MagicMock) -> None:
+        import numpy as np
+
+        class DupCap:
+            """Each unique frame is repeated 2-3 times (≈55% dup reads)."""
+
+            def __init__(self) -> None:
+                self.unique = 0
+                self.repeats = 0
+
+            def read(self):
+                if self.repeats <= 0:
+                    self.unique += 1
+                    self.repeats = 2 + (self.unique % 2)
+                self.repeats -= 1
+                val = int(self.unique % 250) + 1
+                f = np.full((240, 320, 3), val, dtype=np.uint8)
+                return True, f
+
+        base_emb = np.random.randn(128).astype(np.float64)
+        base_emb = base_emb / np.linalg.norm(base_emb) * 8.0
+
+        def _embed_side_effect(frame_in, lm, onnx_fwd=None, **kwargs):
+            step = int(frame_in[0, 0, 0])
+            delta = np.random.randn(128).astype(np.float64) * 0.15
+            e = base_emb + delta * max(1, step)
+            e = e / np.linalg.norm(e) * 8.0
+            t[0] += LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.02
+            return e.tolist(), SimpleNamespace(aligned_bgr=frame_in.copy()), 1.0, None
+
+        mock_embed.side_effect = _embed_side_effect
+        t = [0.0]
+        spoken: list[str] = []
+
+        def clock() -> float:
+            return t[0]
+
+        def speak(text: str, *, blocking: bool = False) -> None:
+            spoken.append(text)
+            t[0] += 0.05
+
+        reader = LatestFrameReader(DupCap())
+        try:
+            detector = MagicMock()
+            detector.detect.return_value = _fake_det()
+            fasnet = MagicMock()
+            fasnet.analyze_full_frame.return_value = _real_fas()
+            facenet = MagicMock()
+
+            with patch(
+                "live_enrollment.read_fresh_frame",
+                side_effect=_read_fresh_frame,
+            ):
+                with tempfile.TemporaryDirectory() as td:
+                    ok, _msg = run_live_enroll_loop(
+                        cap=reader,
+                        window="t",
+                        detector=detector,
+                        fasnet=fasnet,
+                        facenet=facenet,
+                        identity="user_1",
+                        live_path=Path(td) / "live.json",
+                        poll_key=lambda _ms: 0,
+                        interrupt_check=lambda: False,
+                        min_interval_s=0.0,
+                        speak_fn=speak,
+                        clock=clock,
+                    )
+            self.assertTrue(ok)
+            self.assertLess(t[0], 8.0)
+            self.assertEqual(spoken[0], ENROLL_PHRASE_START)
+            self.assertIn(enroll_success_line("user_1"), spoken)
+        finally:
+            reader.release()
+
+    @patch("live_enrollment.embed_with_scrfd_align")
+    def test_static_camera_fails(self, mock_embed: MagicMock) -> None:
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        emb = (np.random.randn(128) * 8.0).tolist()
+        mock_embed.return_value = (emb, SimpleNamespace(aligned_bgr=frame), 1.0, None)
+
+        class StaticCap:
+            def read(self):
+                return True, frame.copy()
+
+        spoken: list[str] = []
+        cap = MagicMock()
+        cap.read.return_value = (True, frame.copy())
+        detector = MagicMock()
+        detector.detect.return_value = _fake_det()
+        fasnet = MagicMock()
+        fasnet.analyze_full_frame.return_value = _real_fas()
+        facenet = MagicMock()
+        t = [0.0]
+
+        def speak(text: str, *, blocking: bool = False) -> None:
+            spoken.append(text)
+
+        def _embed_tick(frame_in, lm, onnx_fwd=None, **kwargs):
+            t[0] += LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.05
+            return emb, SimpleNamespace(aligned_bgr=frame_in), 1.0, None
+
+        mock_embed.side_effect = _embed_tick
+        with tempfile.TemporaryDirectory() as td:
+            ok, msg = run_live_enroll_loop(
+                cap=cap,
+                window="t",
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                identity="user_1",
+                live_path=Path(td) / "live.json",
+                poll_key=lambda _ms: 0,
+                interrupt_check=lambda: False,
+                min_interval_s=0.0,
+                speak_fn=speak,
+                clock=lambda: t[0],
+            )
+        self.assertFalse(ok)
+        self.assertIn("timeout", msg)
 
 
 class EmptyGalleryTests(unittest.TestCase):
@@ -449,7 +591,13 @@ class EmptyGalleryTests(unittest.TestCase):
         embs = []
         for i in range(3):
             f = np.full_like(frame, i, dtype=np.uint8)
-            cap_obj.try_add_frame(f, det=det, fas=_real_fas(), onnx_fwd=onnx)
+            cap_obj.try_add_frame(
+                f,
+                det=det,
+                fas=_real_fas(),
+                onnx_fwd=onnx,
+                now=float(i) * (LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.05),
+            )
             embs.append(cap_obj.embeddings[-1])
         base = empty_enrollment_db()
         merged = merge_enrollment_galleries(base, empty_enrollment_db())

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,16 +28,15 @@ import numpy as np
 
 from analyze_fasnet_temporal_aggregation import _decide_from_real_mass
 from challenge1_pose import pose_from_landmarks
-from challenge1_tts import prewarm_tts, speak_instruction
+from challenge1_tts import speak_instruction
 from facenet_identity import (
-    NEAR_DUPLICATE_DISTANCE,
     empty_enrollment_db,
     ensure_identity_record,
     identity_embedding_count,
-    is_near_duplicate,
     load_enrollments,
     save_enrollments,
 )
+from research_e2e_perf import LatestFrameReader, read_fresh_frame
 from fasnet_liveness import FasNetClass, FasNetResult
 from research_e2e_pad import (
     FROZEN_PAD_REAL_MIN,
@@ -45,7 +45,6 @@ from research_e2e_pad import (
 )
 from research_e2e_decision import E2EPhase
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel
-from research_facenet_diag import crop_content_sha256_12
 from research_facenet_evidence import RESEARCH_GALLERY_VECTOR_NORM_MIN
 from research_facenet_scrfd_align import embed_with_scrfd_align
 
@@ -60,7 +59,9 @@ DEFAULT_LIVE_ENROLL_LOG_PATH = (
 # Enough samples for stable research windows (PAD min_valid=5, continuity min_valid=5)
 # without a long capture session at ~2–5 Hz eval cadence.
 LIVE_ENROLL_TARGET_COUNT = 15
-LIVE_ENROLL_TIMEOUT_S = 45.0
+LIVE_ENROLL_TIMEOUT_S = 25.0
+LIVE_ENROLL_MIN_SAMPLE_SPACING_S = 0.150
+LIVE_ENROLL_SAME_IMAGE_L2 = 0.30
 LIVE_ENROLL_MIN_EMBED_NORM = RESEARCH_GALLERY_VECTOR_NORM_MIN  # 6.0 — gallery quality floor
 
 # Voice-guided enrollment: face too small when SCRFD interocular distance (px) is below this.
@@ -68,26 +69,18 @@ LIVE_ENROLL_MIN_INTEROCULAR_PX = 40.0
 
 _log = logging.getLogger(__name__)
 
-ENROLL_PHRASE_START = "Enrollment started. Look at the camera."
+ENROLL_PHRASE_START = "Look at the camera and hold still."
 ENROLL_PHRASE_TURN_LEFT = "Slowly turn your head a little to the left."
 ENROLL_PHRASE_TURN_RIGHT = "Now slowly turn a little to the right."
 ENROLL_PHRASE_CENTER = "Now look straight at the camera."
-ENROLL_PHRASE_SUCCESS = "Thank you. You are enrolled."
+ENROLL_PHRASE_SUCCESS = "You are registered. Welcome, {name}."
 ENROLL_PHRASE_MOVE_CLOSER = "Please move closer."
 ENROLL_PHRASE_ONE_PERSON = "Only one person, please."
 ENROLL_PHRASE_FACE_CAMERA = "Please face the camera."
 ENROLL_PHRASE_KEEP_IN_VIEW = "Please keep your face in view."
 ENROLL_PHRASE_TRY_AGAIN = "Please try again."
 
-ENROLL_TIMELINE: tuple[tuple[float, str], ...] = (
-    (0.0, ENROLL_PHRASE_START),
-    (5.0, ENROLL_PHRASE_TURN_LEFT),
-    (10.0, ENROLL_PHRASE_TURN_RIGHT),
-    (15.0, ENROLL_PHRASE_CENTER),
-)
-ENROLL_STALL_PROGRESS_S = 8.0
-ENROLL_STALL_MAX_PHRASES = 2
-# Max wait for first phrase playback before anchoring the 45s clock anyway.
+# Max wait for first phrase playback before anchoring the enrollment clock.
 ENROLL_ANCHOR_MAX_WAIT_S = 1.5
 
 ENROLL_HINT_NONE = ""
@@ -266,7 +259,7 @@ class LiveEnrollmentCapture:
     min_embed_norm: float = LIVE_ENROLL_MIN_EMBED_NORM
     embeddings: list[list[float]] = field(default_factory=list)
     yaws: list[float] = field(default_factory=list)
-    frame_hashes: set[str] = field(default_factory=set)
+    last_accept_at: float = 0.0
     last_status: str = "hold still — collecting"
     last_reject: str = ""
     reject_stats: EnrollRejectStats = field(default_factory=EnrollRejectStats)
@@ -293,9 +286,13 @@ class LiveEnrollmentCapture:
         det: Any,
         fas: FasNetResult,
         onnx_fwd: Any,
+        now: float | None = None,
     ) -> bool:
         """Return True if one embedding was accepted."""
         self.last_reject = ""
+        t_now = float(now if now is not None else time.perf_counter())
+        if self.embeddings and (t_now - self.last_accept_at) < LIVE_ENROLL_MIN_SAMPLE_SPACING_S:
+            return False
         face_decision = det.decision.value
         if det.face_count != 1 or face_decision != "FACE_OK":
             self.last_reject = (
@@ -321,31 +318,29 @@ class LiveEnrollmentCapture:
             self.last_reject = f"scrfd_align:{err or 'failed'}"
             self.reject_stats.note(self.last_reject)
             return False
-        if aligned.aligned_bgr is not None:
-            fh = crop_content_sha256_12(aligned.aligned_bgr)
-            if fh in self.frame_hashes:
-                self.last_reject = "duplicate_frame"
-                self.reject_stats.note(self.last_reject)
-                return False
-            self.frame_hashes.add(fh)
         emb_norm = float(np.linalg.norm(np.asarray(emb, dtype=np.float64)))
         if emb_norm < self.min_embed_norm:
             self.last_reject = f"low_norm:{emb_norm:.3f}<{self.min_embed_norm}"
             self.reject_stats.note(self.last_reject)
             return False
-        near, dist = is_near_duplicate(
-            emb,
-            self.embeddings,
-            duplicate_distance=NEAR_DUPLICATE_DISTANCE,
-        )
-        if near:
-            self.last_reject = f"near_dup:d={dist:.2f}"
-            self.reject_stats.note(self.last_reject)
-            return False
+        if self.embeddings:
+            prev = np.asarray(self.embeddings[-1], dtype=np.float64)
+            cur = np.asarray(emb, dtype=np.float64)
+            same_l2 = float(np.linalg.norm(cur - prev))
+            if same_l2 < LIVE_ENROLL_SAME_IMAGE_L2:
+                self.last_reject = f"same_image_l2:{same_l2:.3f}"
+                self.reject_stats.note(self.last_reject)
+                print(
+                    f"[ENROLL] guard reject same_image L2={same_l2:.3f} "
+                    f"< {LIVE_ENROLL_SAME_IMAGE_L2}",
+                    file=sys.stderr,
+                )
+                return False
         pose = pose_from_landmarks(lm) if lm is not None else None
         if pose is not None:
             self.yaws.append(float(pose.yaw))
         self.embeddings.append(list(emb))
+        self.last_accept_at = t_now
         self.last_status = f"accepted {self.count}/{self.target_count}"
         return True
 
@@ -638,6 +633,10 @@ def _enroll_failure_spoken_reason(session: LiveEnrollmentCapture, det: Any) -> s
     return _spoken_failure_reason(session, det)
 
 
+def enroll_success_line(identity: str) -> str:
+    return ENROLL_PHRASE_SUCCESS.format(name=identity)
+
+
 def run_live_enroll_loop(
     *,
     cap: Any,
@@ -658,6 +657,7 @@ def run_live_enroll_loop(
     speak_fn: Callable[..., None] = speak_instruction,
     clock: Callable[[], float] = time.perf_counter,
     enroll_debug: bool = False,
+    profiler: Any | None = None,
 ) -> tuple[bool, str]:
     """
     Voice-guided blocking capture loop. Samples continuously until 15 valid
@@ -665,8 +665,7 @@ def run_live_enroll_loop(
     """
     if on_hold_telemetry is not None:
         on_hold_telemetry()
-    prewarm_tts(background=True)
-    first_phrase = ENROLL_TIMELINE[0][1]
+    first_phrase = ENROLL_PHRASE_START
     anchor_at: list[float | None] = [None]
     anchor_event = threading.Event()
 
@@ -678,10 +677,11 @@ def run_live_enroll_loop(
     speech = EnrollSpeechSequencer(
         speak_fn=speak_fn, on_playback_start=_on_playback_start
     )
-    timeline_fired: set[float] = set()
     last_det: Any = SimpleNamespace(
         face_count=0, decision=SimpleNamespace(value="NO_FACE"), faces=[]
     )
+    last_cam_seq = 0
+    reader = cap if isinstance(cap, LatestFrameReader) else None
     try:
         if on_enroll_start is not None:
             on_enroll_start()
@@ -691,40 +691,37 @@ def run_live_enroll_loop(
         speech.say(first_phrase)
         anchor_event.wait(timeout=ENROLL_ANCHOR_MAX_WAIT_S)
         session.t0 = float(anchor_at[0] if anchor_at[0] is not None else clock())
-        timeline_fired.add(ENROLL_TIMELINE[0][0])
         last_eval = 0.0
         last_progress_emit = -1
-        last_count = 0
-        last_progress_at = session.t0
-        stall_phrases = 0
         while not interrupt_check():
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                time.sleep(0.02)
-                continue
+            if reader is not None:
+                ok, frame, cam_seq, is_new = read_fresh_frame(
+                    reader,
+                    last_cam_seq,
+                    interrupt_check=interrupt_check,
+                    wait=True,
+                )
+                if not is_new:
+                    if not ok or frame is None:
+                        time.sleep(0.01)
+                    continue
+                last_cam_seq = cam_seq
+            else:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.02)
+                    continue
             display = frame.copy()
             now = clock()
             elapsed = now - session.t0
-            for t_mark, phrase in ENROLL_TIMELINE:
-                if t_mark in timeline_fired or elapsed < t_mark:
-                    continue
-                speech.say(phrase)
-                timeline_fired.add(t_mark)
-            if session.count > last_count:
-                last_count = session.count
-                last_progress_at = now
-            elif (
-                session.count < session.target_count
-                and elapsed >= ENROLL_TIMELINE[-1][0]
-                and now - last_progress_at >= ENROLL_STALL_PROGRESS_S
-                and stall_phrases < ENROLL_STALL_MAX_PHRASES
-            ):
-                speech.say(ENROLL_PHRASE_KEEP_IN_VIEW)
-                stall_phrases += 1
-                last_progress_at = now
             if now - last_eval >= max(0.0, min_interval_s):
                 last_eval = now
-                det = detector.detect(frame)
+                if profiler is not None:
+                    cm = profiler.stage("enroll_detect")
+                else:
+                    cm = nullcontext()
+                with cm:
+                    det = detector.detect(frame)
                 last_det = det
                 hint = ENROLL_HINT_NONE
                 if det.face_count > 1:
@@ -733,7 +730,11 @@ def run_live_enroll_loop(
                     hint = ENROLL_HINT_MOVE_CLOSER
                 if det.face_count == 1 and det.decision.value == "FACE_OK":
                     f0 = det.faces[0]
-                    fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                    if profiler is not None:
+                        with profiler.stage("enroll_pad"):
+                            fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                    else:
+                        fas = fasnet.analyze_full_frame(frame, f0.bbox)
                 else:
                     fas = FasNetResult(
                         is_real=None,
@@ -748,12 +749,25 @@ def run_live_enroll_loop(
                     pad_ok, _ = frame_pad_state_real(
                         face_decision=det.decision.value, fas=fas
                     )
-                accepted = session.try_add_frame(
-                    frame,
-                    det=det,
-                    fas=fas,
-                    onnx_fwd=facenet._onnx_fwd,
-                )
+                if profiler is not None:
+                    with profiler.stage("enroll_embed"):
+                        accepted = session.try_add_frame(
+                            frame,
+                            det=det,
+                            fas=fas,
+                            onnx_fwd=facenet._onnx_fwd,
+                            now=now,
+                        )
+                else:
+                    accepted = session.try_add_frame(
+                        frame,
+                        det=det,
+                        fas=fas,
+                        onnx_fwd=facenet._onnx_fwd,
+                        now=now,
+                    )
+                if profiler is not None:
+                    profiler.note_enroll_eval(accepted=accepted)
                 _enroll_debug_line(
                     enabled=enroll_debug,
                     elapsed=elapsed,
@@ -774,8 +788,7 @@ def run_live_enroll_loop(
                 speech.flush()
                 _print_enroll_reject_summary(session)
                 reason = _spoken_failure_reason(session, last_det)
-                speech.say_and_wait(reason)
-                speech.say_and_wait(ENROLL_PHRASE_TRY_AGAIN)
+                speech.say_and_wait(f"{reason} Please try again.")
                 speech.shutdown(flush_first=False)
                 draw_live_enroll_overlay(display, session, elapsed_s=elapsed)
                 cv2.imshow(window, display)
@@ -800,8 +813,7 @@ def run_live_enroll_loop(
             speech.flush()
             _print_enroll_reject_summary(session)
             reason = _spoken_failure_reason(session, last_det)
-            speech.say_and_wait(reason)
-            speech.say_and_wait(ENROLL_PHRASE_TRY_AGAIN)
+            speech.say_and_wait(f"{reason} Please try again.")
             speech.shutdown(flush_first=False)
             if on_enroll_end is not None:
                 on_enroll_end(False, reason)
@@ -819,7 +831,7 @@ def run_live_enroll_loop(
         )
         speech.flush()
         _print_enroll_reject_summary(session)
-        speech.say_and_wait(ENROLL_PHRASE_SUCCESS)
+        speech.say_and_wait(enroll_success_line(identity))
         speech.shutdown(flush_first=False)
         spread_s = (
             f"{session.yaw_spread:.3f} rad" if session.yaw_spread is not None else "n/a"
