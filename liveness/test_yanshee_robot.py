@@ -24,6 +24,7 @@ from challenge1_tts import (
 )
 from robot_tts import RobotTtsWorker
 from robot_voice import (
+    PHRASE_CANNOT_SEE,
     PHRASE_EMPTY_GALLERY,
     RobotVoiceController,
     deny_phrase,
@@ -371,9 +372,9 @@ class RobotVoiceMappingTests(unittest.TestCase):
             "live face",
             deny_phrase(detail="full", deny_kind="spoof", reason="pad_spoof"),
         )
-        self.assertIn(
-            "clearly",
+        self.assertEqual(
             deny_phrase(detail="minimal", deny_kind="no_face", reason="no_face"),
+            PHRASE_CANNOT_SEE,
         )
 
     def test_laptop_muted_when_robot_backend_set(self) -> None:
@@ -383,7 +384,7 @@ class RobotVoiceMappingTests(unittest.TestCase):
             spoken.append(text)
 
         set_robot_speech_backend(robot_speak, mute_laptop=True)
-        with patch("challenge1_tts._speak_powershell", return_value=True):
+        with patch("challenge1_tts.speak_laptop_only"):
             speak_instruction("hello", blocking=True)
         self.assertEqual(spoken, ["hello"])
 
