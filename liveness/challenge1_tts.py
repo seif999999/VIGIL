@@ -1,20 +1,32 @@
 """Offline spoken Challenge 1 instructions (no cloud, no ASR).
 
-Preferred: Windows SAPI via PowerShell System.Speech (no extra pip deps).
-Optional: pyttsx3 if installed. Always fail soft — HUD text remains authoritative.
+Uses one in-process laptop speech engine for the whole session (SAPI via
+``win32com`` when available, else a single ``pyttsx3`` instance on a worker
+thread). Always fail soft — HUD text remains authoritative.
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
+import queue
 import threading
-from typing import Callable
+import time
+from typing import Any, Callable
 
 _prewarm_started = False
 _prewarm_lock = threading.Lock()
 _robot_speak: Callable[..., None] | None = None
 _mute_laptop_tts = False
+_tts_profiler: Callable[[float, float], None] | None = None
+
+
+def set_tts_profiler(cb: Callable[[float, float], None] | None) -> None:
+    """``cb(start_ms, total_ms)`` per spoken laptop phrase when --profile is on."""
+    global _tts_profiler
+    _tts_profiler = cb
+
+
+def laptop_tts_engine_name() -> str:
+    return _LaptopSpeech.get().engine_name
 
 
 def set_robot_speech_backend(
@@ -32,8 +44,103 @@ def clear_robot_speech_backend() -> None:
     set_robot_speech_backend(None, mute_laptop=False)
 
 
+class _LaptopSpeech:
+    """Single worker thread; phrases never overlap."""
+
+    _instance: _LaptopSpeech | None = None
+    _inst_lock = threading.Lock()
+
+    @classmethod
+    def get(cls) -> _LaptopSpeech:
+        with cls._inst_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def __init__(self) -> None:
+        self._q: queue.Queue[tuple[str, threading.Event | None, float]] = queue.Queue()
+        self._ready = threading.Event()
+        self._engine_name = "pending"
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._worker, name="laptop-tts", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+
+    def _init_engine(self) -> tuple[Any, str]:
+        try:
+            import win32com.client  # type: ignore
+
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            return voice, "sapi_win32com"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import pyttsx3  # type: ignore
+
+            eng = pyttsx3.init()
+            return eng, "pyttsx3"
+        except Exception:  # noqa: BLE001
+            return None, "none"
+
+    def _speak_on_engine(self, engine: Any, name: str, text: str) -> None:
+        if engine is None:
+            return
+        if name == "sapi_win32com":
+            engine.Speak(text)
+            return
+        if name == "pyttsx3":
+            engine.say(text)
+            engine.runAndWait()
+            return
+
+    def _worker(self) -> None:
+        engine, name = self._init_engine()
+        self._engine_name = name
+        self._ready.set()
+        while not self._stop.is_set():
+            try:
+                text, done, enqueued_at = self._q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            start_ms = (time.perf_counter() - enqueued_at) * 1000.0
+            t0 = time.perf_counter()
+            try:
+                self._speak_on_engine(engine, name, text)
+            except Exception:  # noqa: BLE001
+                pass
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            if _tts_profiler is not None and text.strip():
+                try:
+                    _tts_profiler(start_ms, total_ms)
+                except Exception:  # noqa: BLE001
+                    pass
+            if done is not None:
+                done.set()
+            self._q.task_done()
+
+    def speak(self, text: str, *, blocking: bool) -> None:
+        if not text:
+            return
+        enqueued_at = time.perf_counter()
+        if blocking:
+            done = threading.Event()
+            self._q.put((text, done, enqueued_at))
+            done.wait(timeout=120.0)
+            return
+        self._q.put((text, None, enqueued_at))
+
+    def warmup(self) -> None:
+        self.speak(" ", blocking=True)
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
 def prewarm_tts(*, background: bool = True) -> None:
-    """Load SAPI / pyttsx3 once so the first user-facing phrase is not delayed."""
+    """Start the laptop engine and warm it so the first phrase is not delayed."""
     global _prewarm_started
     with _prewarm_lock:
         if _prewarm_started:
@@ -44,63 +151,19 @@ def prewarm_tts(*, background: bool = True) -> None:
         if _robot_speak is not None and _mute_laptop_tts:
             _robot_speak(" ", blocking=True)
         else:
-            speak_laptop_only(" ", blocking=True)
+            _LaptopSpeech.get().warmup()
 
     if background:
-        threading.Thread(target=_run, name="challenge1-tts-prewarm", daemon=True).start()
+        threading.Thread(
+            target=_run, name="challenge1-tts-prewarm", daemon=True
+        ).start()
     else:
         _run()
-
-
-def _speak_powershell(text: str) -> bool:
-    ps = shutil.which("powershell") or shutil.which("pwsh")
-    if not ps:
-        return False
-    # Escape single quotes for PowerShell single-quoted string
-    safe = text.replace("'", "''")
-    script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$s.Speak('{safe}')"
-    )
-    try:
-        subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-            check=False,
-            capture_output=True,
-            timeout=15,
-        )
-        return True
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def _speak_pyttsx3(text: str) -> bool:
-    try:
-        import pyttsx3  # type: ignore
-    except ImportError:
-        return False
-    try:
-        eng = pyttsx3.init()
-        eng.say(text)
-        eng.runAndWait()
-        return True
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def speak_laptop_only(text: str, *, blocking: bool = False) -> None:
     """Laptop TTS only (robot fallback path)."""
-
-    def _run() -> None:
-        if _speak_powershell(text):
-            return
-        _speak_pyttsx3(text)
-
-    if blocking:
-        _run()
-    else:
-        threading.Thread(target=_run, name="challenge1-tts", daemon=True).start()
+    _LaptopSpeech.get().speak(text, blocking=blocking)
 
 
 def speak_instruction(text: str, *, blocking: bool = False) -> None:
