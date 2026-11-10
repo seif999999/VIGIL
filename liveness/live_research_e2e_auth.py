@@ -83,7 +83,9 @@ _BAR_FG = (0, 200, 255)
 from challenge1_pose import pose_from_landmarks
 from challenge1_tts import (
     clear_robot_speech_backend,
+    laptop_tts_engine_name,
     set_robot_speech_backend,
+    set_tts_profiler,
     speak_instruction,
     speak_laptop_only,
 )
@@ -129,7 +131,7 @@ from research_e2e_display import (
     ResearchDisplayLoop,
 )
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
-from research_e2e_perf import LatestFrameReader, SessionProfiler
+from research_e2e_perf import LatestFrameReader, SessionProfiler, read_fresh_frame
 from robot_tts import RobotTtsWorker
 from robot_voice import RobotVoiceController
 from session_shutdown import (
@@ -987,6 +989,11 @@ def run_session(
     profiler = SessionProfiler(enabled=bool(getattr(args, "profile", False)))
     if profiler.enabled:
         e2e_print("[INFO] Session profiler enabled (--profile); summary at exit")
+        set_tts_profiler(
+            lambda start_ms, total_ms: profiler.note_tts_phrase(
+                start_ms=start_ms, total_ms=total_ms
+            )
+        )
 
     use_robot_voice = bool(getattr(args, "robot_voice", False)) and not args.no_tts
     if use_robot_voice:
@@ -1020,7 +1027,9 @@ def run_session(
     elif is_robot_camera(getattr(args, "camera", 0)):
         require_robot_ip(args, context="--camera robot")
 
-    prewarm_tts(background=True)
+    prewarm_tts(background=False)
+    if profiler.enabled and not use_robot_voice and not args.no_tts:
+        e2e_print(f"[INFO] Laptop TTS engine={laptop_tts_engine_name()}")
     pipeline._enrollments = db
     pipeline._enrollment_index = build_enrollment_index(db)
     fasnet: FasNetLiveness = pipeline.fasnet
@@ -1258,6 +1267,7 @@ def run_session(
 
     _register_shutdown_cleanups()
     last_eval_t = 0.0
+    last_camera_seq = 0
     # 0 = evaluate every usable preview frame (tests / high-rate research).
     eval_interval_s = max(0.0, float(args.min_interval_ms) / 1000.0)
     debug = False
@@ -1327,6 +1337,7 @@ def run_session(
             ),
             enroll_debug=bool(getattr(args, "enroll_debug", False)),
             speak_fn=enroll_speak,
+            profiler=profiler if profiler.enabled else None,
             )
         finally:
             if display_loop is not None:
@@ -1481,20 +1492,36 @@ def run_session(
                 continue
 
             with profiler.stage("camera_read"):
-                ok, frame = cap.read()
+                ok, frame, cam_seq = cap.read()
             if not ok or frame is None or not frame_is_usable(frame):
                 camera_state = "waiting_for_frames"
                 _publish_hud(frame_ok=False, frame=frame if ok else None)
             else:
                 camera_state = "frames_ok"
-                attempt.frame_seq += 1
-                frame_seq = attempt.frame_seq
+                is_fresh = cam_seq > last_camera_seq
+                if is_fresh:
+                    last_camera_seq = cam_seq
                 now = time.perf_counter()
+                auth_collecting = attempt.phase in (
+                    E2EPhase.COLLECTING_PAD,
+                    E2EPhase.COLLECTING_POST_C1_PAD,
+                    E2EPhase.RETRY,
+                    E2EPhase.RECENTERING_POST_C1,
+                    E2EPhase.RECENTERING_UNSUPPORTED_POSE,
+                )
+                profiler.set_auth_window_active(auth_collecting)
+                if not is_fresh:
+                    _publish_hud(frame_ok=True, perf_now=now, frame=frame)
+                    continue
+                frame_seq = None
                 if now - last_eval_t >= eval_interval_s:
                     last_eval_t = now
+                    attempt.frame_seq += 1
+                    frame_seq = attempt.frame_seq
                     with profiler.stage("scrfd"):
                         det = detector.detect(frame)
-                    profiler.note_eval_frame()
+                    if auth_collecting:
+                        profiler.note_auth_eval_frame()
                     face_count = int(det.face_count)
                     face_decision = det.decision.value
                     live_distance = None

@@ -39,10 +39,13 @@ class SessionProfilerTests(unittest.TestCase):
 
         prof = SessionProfiler(True)
         cap = LatestFrameReader(StaleCap(), profiler=prof)
+        last = 0
         for _ in range(20):
-            cap.read()
+            _ok, _frame, seq = cap.read()
+            if seq > last:
+                last = seq
         cap.release()
-        self.assertGreater(prof._dup_reads, 0)
+        self.assertGreater(prof._stale_seq_skips, 0)
 
     def test_latest_frame_reader_drops_backlog(self) -> None:
         import numpy as np
@@ -59,11 +62,42 @@ class SessionProfilerTests(unittest.TestCase):
 
         cap = LatestFrameReader(SlowCap())
         time.sleep(0.08)
-        ok, frame = cap.read()
+        ok, frame, seq = cap.read()
         cap.release()
         self.assertTrue(ok)
         assert frame is not None
         self.assertGreater(int(frame[0, 0, 0]), 1)
+        self.assertGreater(seq, 0)
+
+    def test_wait_for_new_frame_warns_on_stall(self) -> None:
+        import numpy as np
+
+        class StaticCap:
+            def read(self):
+                return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+        cap = LatestFrameReader(StaticCap())
+        try:
+            time.sleep(0.05)
+            _ok, _frm, seq0 = cap.read()
+            cap._stop.set()
+            _ok2, _f2, seq1 = cap.wait_for_new_frame(seq0, timeout_s=0.15)
+            self.assertFalse(_ok2)
+            self.assertEqual(seq1, seq0)
+        finally:
+            cap.release()
+
+    def test_auth_eval_fps_only_in_window(self) -> None:
+        p = SessionProfiler(True)
+        p.set_auth_window_active(False)
+        p.note_auth_eval_frame()
+        p.set_auth_window_active(True)
+        for _ in range(5):
+            p.note_auth_eval_frame()
+            time.sleep(0.01)
+        rep = p.report()
+        self.assertIn("auth windows only", rep)
+        self.assertIn("eval_fps", rep)
 
 
 if __name__ == "__main__":

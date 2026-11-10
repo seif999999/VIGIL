@@ -33,6 +33,7 @@ from challenge1_session import (
     Challenge1Session,
 )
 from challenge1_tts import speak_instruction
+from research_e2e_perf import LatestFrameReader, read_fresh_frame
 from fasnet_decision_policy import evaluate_fasnet_policy
 
 # Research-mode defaults (physical testing — not production).
@@ -270,11 +271,30 @@ def run_research_challenge1_interactive(
         f"blocking_tts={speak}"
     )
 
+    last_cam_seq = 0
+    reader = cap if isinstance(cap, LatestFrameReader) else None
     while not session.done:
         if interrupt_check and interrupt_check():
             session.cancel()
             break
-        ok, frame = cap.read()
+        if reader is not None:
+            ok, frame, cam_seq, is_new = read_fresh_frame(
+                reader,
+                last_cam_seq,
+                interrupt_check=interrupt_check,
+                wait=True,
+            )
+            if not is_new or frame is None:
+                if not ok and frame is None:
+                    session.observe_detection(
+                        face_count=0,
+                        landmarks=None,
+                        camera_ok=False,
+                    )
+                continue
+            last_cam_seq = cam_seq
+        else:
+            ok, frame = cap.read()
         if not ok or frame is None:
             session.observe_detection(
                 face_count=0,
