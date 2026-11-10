@@ -28,6 +28,7 @@ NECK_WAIT_REACHED_S = 4.0
 NECK_SETTLE_AFTER_S = 0.5
 NECK_RUNTIME_TOOL_MS = 1200
 NECK_RUNTIME_RUNNER_MS = 1200
+NECK_RUNNER_POST_PUT_WAIT_S = 1.7
 NECK_MOTION_MIN_BATTERY_PCT = 35.0
 
 MOTION_PROBE_PATHS = (
@@ -193,6 +194,7 @@ def center_neck(
     target: int = DEFAULT_NECK_CENTER,
     runtime_ms: int = NECK_RUNTIME_RUNNER_MS,
     settle_s: float = NECK_SETTLE_AFTER_S,
+    post_put_wait_s: float | None = None,
     skip_if_busy: bool = True,
     min_battery_pct: float = NECK_MOTION_MIN_BATTERY_PCT,
     stop: threading.Event | None = None,
@@ -244,7 +246,10 @@ def center_neck(
         _head_log(before, tgt, f"skipped({out['skip_reason']})")
         return out
 
-    wait_s = runtime_ms / 1000.0 + max(settle_s, 0.5)
+    if post_put_wait_s is not None:
+        wait_s = float(post_put_wait_s)
+    else:
+        wait_s = runtime_ms / 1000.0 + max(settle_s, 0.5)
     interruptible_sleep(wait_s, stop)
 
     after, read_err2 = read_neck_lr(client)
@@ -296,5 +301,8 @@ class YansheeNeckCenter:
         center_neck(
             self.client,
             target=self.target,
+            runtime_ms=NECK_RUNTIME_RUNNER_MS,
+            post_put_wait_s=NECK_RUNNER_POST_PUT_WAIT_S,
+            skip_if_busy=False,
             stop=getattr(self, "_stop_event", None),
         )
