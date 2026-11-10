@@ -133,16 +133,12 @@ def build_voice_catalog() -> tuple[VoiceCatalogEntry, ...]:
             )
         )
     enroll_map = (
-        (ENROLL_PHRASE_START, "Live enroll timeline t=0", "1"),
-        (ENROLL_PHRASE_TURN_LEFT, "Live enroll timeline t=5s", "2"),
-        (ENROLL_PHRASE_TURN_RIGHT, "Live enroll timeline t=10s", "3"),
-        (ENROLL_PHRASE_CENTER, "Live enroll timeline t=15s", "4"),
-        (ENROLL_PHRASE_MOVE_CLOSER, "Enroll stall / failure guidance", "—"),
+        (ENROLL_PHRASE_START, "Press E: enrollment opening prompt", "1"),
+        (ENROLL_PHRASE_MOVE_CLOSER, "Enroll failure guidance", "—"),
         (ENROLL_PHRASE_ONE_PERSON, "Enroll failure (multi-face)", "—"),
         (ENROLL_PHRASE_FACE_CAMERA, "Enroll failure (no face)", "—"),
-        (ENROLL_PHRASE_KEEP_IN_VIEW, "Enroll stall guidance", "—"),
-        (ENROLL_PHRASE_TRY_AGAIN, "After enroll failure reason", "—"),
-        (enroll_ok_tpl, "Enroll success (replaces ENROLL_PHRASE_SUCCESS)", "last"),
+        (ENROLL_PHRASE_TRY_AGAIN, "Appended after enroll failure reason", "—"),
+        (enroll_ok_tpl, "Enroll success (spoken at end)", "last"),
     )
     for phrase, trig, order in enroll_map:
         entries.append(

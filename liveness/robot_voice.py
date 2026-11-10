@@ -34,9 +34,7 @@ PHRASE_RECENTER = (
     "I cannot see you clearly. Please look straight at the camera."
 )
 PHRASE_ACCESS_DENIED = "Access denied."
-PHRASE_CANNOT_SEE = (
-    "I cannot see you clearly. Please look straight at the camera."
-)
+PHRASE_CANNOT_SEE = "I cannot see a face, please look at the camera"
 PHRASE_EMPTY_GALLERY = (
     "No one is registered yet. Please press E to register."
 )
@@ -47,8 +45,13 @@ def enroll_success_phrase(identity: str) -> str:
 
 
 def map_enrollment_phrase(text: str, *, identity: str = "") -> str:
-    if text == ENROLL_PHRASE_SUCCESS and identity:
+    if identity and (
+        text == ENROLL_PHRASE_SUCCESS
+        or (text.startswith("You are registered") and "{name}" not in text)
+    ):
         return enroll_success_phrase(identity)
+    if identity and "{name}" in text:
+        return text.format(name=speech_display_name(identity))
     return text
 
 
@@ -63,7 +66,7 @@ def deny_phrase(
     r = (reason or "").lower()
     if gallery_empty and "identity_unavailable" in r:
         return PHRASE_EMPTY_GALLERY
-    if "no_face" in r or pad_n_valid == 0:
+    if "no_face" in r or (pad_n_valid == 0 and "identity_unavailable" not in r):
         if deny_kind in (DENY_NO_FACE, DENY_OTHER) or "no_face" in r:
             if detail == "full" and "no_face" in r and deny_kind == DENY_NO_FACE:
                 return "I cannot see a face."

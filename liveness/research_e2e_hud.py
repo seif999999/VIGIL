@@ -11,8 +11,10 @@ from research_e2e_decision import E2EPhase
 from research_e2e_pad import FROZEN_PAD_WINDOW_S
 
 # Must match live_enrollment.LIVE_ENROLL_TIMEOUT_S (display only).
-HUD_ENROLL_TOTAL_S = 45.0
-HUD_EMPTY_GALLERY_HINT = "No one is registered yet. Press E to register."
+HUD_ENROLL_TOTAL_S = 25.0
+HUD_EMPTY_GALLERY_HINT = (
+    "No one is registered yet. Please press E to register."
+)
 
 # BGR colors aligned with Webots robot states (event_parser body colours).
 HUD_CHECKING = (191, 115, 38)
@@ -110,6 +112,8 @@ def plain_language_reason(
         return "Passed"
     if "pad_spoof" in r or pad_state == "SPOOF" or real_person == "NO":
         return "Not a live face"
+    if "no_face" in r or face_decision in ("NO_FACE",) or face_count == 0:
+        return "No face — please look at the camera"
     if "pad_invalid" in r or pad_state in ("INVALID", "ERROR"):
         return "Not a live face"
     if "unknown_identity" in r:
@@ -118,8 +122,6 @@ def plain_language_reason(
         return "Face not recognized"
     if "identity_unavailable" in r:
         return "Face not recognized"
-    if "no_face" in r or face_decision in ("NO_FACE",) or face_count == 0:
-        return "No face"
     if "face_too_small" in r or face_decision == "FACE_TOO_SMALL":
         return "Face too small"
     if "multiple" in r or face_count > 1:

@@ -13,7 +13,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | — | I cannot see you clearly. Please look straight at the camera. | speak_instruction('Face the camera') during post-C1 or unsupported-pose recenter | yes | yes | challenge |
 | last | Access granted. Welcome, <name>. | Final ACCEPT (matched identity spoken via speech_display_name) | yes | yes | challenge, passive |
 | last | Access denied. | Final DENY minimal (spoof, unknown, challenge fail, uncertain, generic) | yes | no | challenge, passive |
-| last | I cannot see you clearly. Please look straight at the camera. | Final DENY minimal (no_face or pad_n_valid==0) | yes | no | challenge, passive |
+| last | I cannot see a face, please look at the camera | Final DENY minimal (no_face or pad_n_valid==0) | yes | no | challenge, passive |
 | last | No one is registered yet. Please press E to register. | Final DENY minimal (empty gallery + identity_unavailable) | yes | no | challenge, passive |
 | last | Access denied. I do not recognise you. | Final DENY (deny_kind=unknown_identity) | no | yes | challenge, passive |
 | last | Access denied. This does not look like a live face. | Final DENY (deny_kind=spoof) | no | yes | challenge, passive |
@@ -21,16 +21,12 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | last | Access denied. | Final DENY (deny_kind=uncertain or challenge_fail) | no | yes | challenge, passive |
 | after uncertain+match, per C1 step | Look left | Challenge 1 prompt (LOOK_LEFT), blocking before move window | yes | yes | challenge |
 | after uncertain+match, per C1 step | Look right | Challenge 1 prompt (LOOK_RIGHT), blocking before move window | yes | yes | challenge |
-| 1 | Enrollment started. Look at the camera. | Press E live enroll: Live enroll timeline t=0 | yes | yes | enroll |
-| 2 | Slowly turn your head a little to the left. | Press E live enroll: Live enroll timeline t=5s | yes | yes | enroll |
-| 3 | Now slowly turn a little to the right. | Press E live enroll: Live enroll timeline t=10s | yes | yes | enroll |
-| 4 | Now look straight at the camera. | Press E live enroll: Live enroll timeline t=15s | yes | yes | enroll |
-| — | Please move closer. | Press E live enroll: Enroll stall / failure guidance | yes | yes | enroll |
+| 1 | Look at the camera and hold still. | Press E live enroll: Press E: enrollment opening prompt | yes | yes | enroll |
+| — | Please move closer. | Press E live enroll: Enroll failure guidance | yes | yes | enroll |
 | — | Only one person, please. | Press E live enroll: Enroll failure (multi-face) | yes | yes | enroll |
 | — | Please face the camera. | Press E live enroll: Enroll failure (no face) | yes | yes | enroll |
-| — | Please keep your face in view. | Press E live enroll: Enroll stall guidance | yes | yes | enroll |
-| — | Please try again. | Press E live enroll: After enroll failure reason | yes | yes | enroll |
-| last | You are registered. Welcome, <name>. | Press E live enroll: Enroll success (replaces ENROLL_PHRASE_SUCCESS) | yes | yes | enroll |
+| — | Please try again. | Press E live enroll: Appended after enroll failure reason | yes | yes | enroll |
+| last | You are registered. Welcome, <name>. | Press E live enroll: Enroll success (spoken at end) | yes | yes | enroll |
 
 ## Typical challenge attempt order
 

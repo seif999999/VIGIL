@@ -35,6 +35,21 @@ class RobotVoiceScriptTests(unittest.TestCase):
             "Regenerate ROBOT_VOICE_SCRIPT.md from robot_voice_catalog.render_robot_voice_script_md()",
         )
 
+    def test_no_face_minimal_phrase(self) -> None:
+        from attempt_logger import DENY_NO_FACE
+        from robot_voice import deny_phrase
+
+        self.assertEqual(
+            deny_phrase(
+                detail="minimal",
+                deny_kind=DENY_NO_FACE,
+                reason="no_face",
+                gallery_empty=False,
+                pad_n_valid=0,
+            ),
+            PHRASE_CANNOT_SEE,
+        )
+
     def test_empty_gallery_deny_phrase(self) -> None:
         from attempt_logger import DENY_OTHER
         from robot_voice import deny_phrase
