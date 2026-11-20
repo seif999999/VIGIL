@@ -11,7 +11,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | 1 | Please look at the camera. | AttemptTelemetry.start (new attempt_id, once per attempt) | yes | yes | challenge, passive |
 | — | Please look at the camera. | PAD route decision=RETRY | yes | yes | challenge, passive |
 | — | I cannot see you clearly. Please look straight at the camera. | speak_instruction('Face the camera') during post-C1 or unsupported-pose recenter | yes | yes | challenge |
-| last | Access granted. Welcome, <name>. | Final ACCEPT (matched identity spoken via speech_display_name) | yes | yes | challenge, passive |
+| last | Access granted. Welcome. | Final ACCEPT (no name spoken) | yes | yes | challenge, passive |
 | last | Access denied. | Final DENY minimal (spoof, unknown, challenge fail, uncertain, generic) | yes | no | challenge, passive |
 | last | I cannot see a face, please look at the camera | Final DENY minimal (no_face or pad_n_valid==0) | yes | no | challenge, passive |
 | last | No one is registered yet. Please press E to register. | Final DENY minimal (empty gallery + identity_unavailable) | yes | no | challenge, passive |
@@ -26,7 +26,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | — | Only one person, please. | Press E live enroll: Enroll failure (multi-face) | yes | yes | enroll |
 | — | Please face the camera. | Press E live enroll: Enroll failure (no face) | yes | yes | enroll |
 | — | Please try again. | Press E live enroll: Appended after enroll failure reason | yes | yes | enroll |
-| last | You are registered. Welcome, <name>. | Press E live enroll: Enroll success (spoken at end) | yes | yes | enroll |
+| last | You are registered. Welcome. | Press E live enroll: Enroll success (spoken at end) | yes | yes | enroll |
 
 ## Typical challenge attempt order
 
@@ -34,7 +34,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 2. Please look at the camera.
 3. PAD collection / routing (silent).
 4. On RETRY: Please look at the camera.
-5. On UNCERTAIN+MATCH: Challenge 1 — Look left / Look right (per `--c1-steps`).
+5. On PAD UNCERTAIN or identity UNCERTAIN: Challenge 1 — Look left / Look right (per `--c1-steps`).
 6. Optional recenter: I cannot see you clearly…
 7. Final ACCEPT or DENY phrase (once per attempt).
 
