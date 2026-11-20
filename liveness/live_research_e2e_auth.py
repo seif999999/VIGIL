@@ -1,7 +1,7 @@
 """LOCAL RESEARCH end-to-end authentication test (camera).
 
-Integrates SCRFD + frozen FasNet 5s median PAD + FaceNet (9.0) + Challenge 1.
-Challenge 2 is NOT implemented — never simulated or reported as passed.
+Integrates SCRFD + frozen FasNet 5s median PAD + FaceNet (9.0), C1 and C2 voice.
+C2 operating points are uncalibrated; lip alignment does not prove audio origin.
 
 Does NOT change default live_friend_auth behavior, thresholds, models, or enrollment.
 Production activation remains off.
@@ -17,16 +17,20 @@ See RESEARCH_E2E.md.
 from __future__ import annotations
 
 import argparse
+import secrets
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 
 from auth_pipeline import FriendAuthPipeline
+from c2_voice import (ASSETS as C2_ASSETS, C2Result, collect_voice_enrollment,
+                      pick_challenge_sentence)
+from c2_voice_runtime import C2VoiceRuntime
 from challenge1_session import Challenge1FailReason
 from challenge1_tts import prewarm_tts
 from face_bridge import load_face_detector_module
@@ -62,12 +66,15 @@ from research_e2e_decision import (
     IdentityState,
     IdentityWindowSummary,
     compare_agg_decisions,
+    apply_always_challenge1_route,
     apply_passive_mode_route,
+    apply_random_cascade_route,
     enforce_same_identity_after_c1,
     frozen_pad_banner,
     is_unsupported_pose_identity_gap,
     normalize_identity_agg_policy,
     route_after_challenge1,
+    route_after_challenge2,
     route_after_pad_window,
     summarize_identity,
 )
@@ -80,7 +87,7 @@ _WHITE = (240, 240, 240)
 _PANEL = (24, 24, 24)
 _BAR_BG = (60, 60, 60)
 _BAR_FG = (0, 200, 255)
-from challenge1_pose import pose_from_landmarks
+from challenge1_pose import HeadDirection, pose_from_landmarks
 from challenge1_tts import (
     clear_robot_speech_backend,
     laptop_tts_engine_name,
@@ -93,6 +100,7 @@ from research_e2e_challenge1 import (
     RESEARCH_C1_N_STEPS,
     RESEARCH_C1_STEP_TIMEOUT_MS,
     ResearchChallenge1Timing,
+    fixed_instruction_sequence_research,
     run_research_challenge1_interactive,
 )
 from research_post_c1_recenter import (
@@ -105,6 +113,7 @@ from research_post_c1_recenter import (
 )
 from research_e2e_pad import (
     FROZEN_PAD_MIN_VALID,
+    AUTH_PAD_REAL_MIN,
     FROZEN_PAD_REAL_MIN,
     FROZEN_PAD_SPOOF_MIN,
     FROZEN_PAD_WINDOW_S,
@@ -122,8 +131,21 @@ from research_facenet_diag import (
     save_diag_capture,
     suspect_collapsed_embed,
 )
-from attempt_logger import AttemptLogger, add_cli_args as add_attempt_log_cli_args
+from attempt_logger import (
+    FINAL_INCOMPLETE,
+    AttemptLogger,
+    add_cli_args as add_attempt_log_cli_args,
+)
 from attempt_telemetry import AttemptTelemetry
+from session_research_log import (
+    REASON_STALE_C1,
+    add_session_research_cli_args,
+    c1_result_is_stale,
+    default_session_logger_from_args,
+    make_reset_event,
+    new_session_id,
+    plan_random_c1_instructions,
+)
 from research_console import e2e_print
 from research_e2e_display import (
     DisplayHangWatchdog,
@@ -131,9 +153,18 @@ from research_e2e_display import (
     ResearchDisplayLoop,
 )
 from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
-from research_e2e_perf import LatestFrameReader, SessionProfiler, read_fresh_frame
+from research_e2e_perf import (
+    LatestFrameReader,
+    SessionProfiler,
+    read_fresh_frame,
+    unpack_camera_read,
+)
 from robot_tts import RobotTtsWorker
-from robot_voice import RobotVoiceController
+from robot_voice import LaptopTtsWorker, RobotVoiceController
+from c1_continuity_diag import C1ContinuityProbe
+
+# Max pre-C1 embeddings kept per attempt as C1 continuity reference (diag only).
+C1_CONT_REF_MAX = 12
 from session_shutdown import (
     ROBOT_STEP_BUDGET_S,
     SessionShutdown,
@@ -156,14 +187,132 @@ from research_facenet_scrfd_align import reason_is_unsupported_pose
 from research_identity_continuity import ContinuityConfig, assess_facenet_continuity
 from live_enrollment import (
     DEFAULT_LIVE_ENROLLMENTS_PATH,
+    ENROLL_HINT_COOLDOWN_S,
+    ENROLL_PHRASE_MOVE_CLOSER,
+    face_too_small_for_enroll,
     add_live_enroll_cli_args,
     handle_live_clear_cli,
     load_live_enrollments,
+    next_auto_enroll_name,
     resolve_enroll_name,
     run_live_enroll_loop,
 )
 
 WINDOW = "VIGIL Research E2E Auth"
+
+
+def parse_research_auth_mode(
+    mode: str,
+) -> tuple[str, bool, bool]:
+    """Return (auth_mode, c1_always, is_passive).
+
+    Supervisor comparison conditions (webcam):
+      passive — passive only (no Challenge 1)
+      fixed   — active routing + Challenge 1 every session, fixed LEFT[/RIGHT]
+      random  — uncertain-triggered C1; remaining uncertainty denies
+      random_voice — uncertain-triggered C1 then C2 if still uncertain
+      challenge / active — legacy uncertain-triggered Challenge 1
+    """
+    m = str(mode or "challenge").strip().lower()
+    if m == "active":
+        m = "challenge"
+    if m == "passive":
+        return "passive", False, True
+    if m == "fixed":
+        return "fixed", True, False
+    if m == "random":
+        return "random", False, False
+    if m == "random_voice":
+        return "random_voice", False, False
+    return "challenge", False, False
+
+
+def _plan_c1_instructions_for_attempt(
+    attempt: AttemptState,
+    *,
+    rng: secrets.SystemRandom | None = None,
+) -> None:
+    """Session-bound instruction plan for fixed/random research modes."""
+    if attempt.auth_mode not in ("fixed", "random", "random_voice"):
+        attempt.c1_planned_instructions = None
+        attempt.c1_plan_session_id = ""
+        return
+    n = int(attempt.c1_steps)
+    if attempt.auth_mode == "fixed":
+        attempt.c1_planned_instructions = fixed_instruction_sequence_research(n)
+    elif attempt.auth_mode in ("random", "random_voice"):
+        attempt.c1_planned_instructions = plan_random_c1_instructions(n, rng=rng)
+    else:
+        attempt.c1_planned_instructions = None
+        attempt.c1_plan_session_id = ""
+        return
+    attempt.c1_plan_session_id = attempt.session_id
+
+
+def _init_attempt_session(attempt: AttemptState, *, perf_t: float | None = None) -> None:
+    attempt.session_id = new_session_id()
+    attempt.session_start_utc = utc_now_iso()
+    attempt.session_start_perf = (
+        perf_t if perf_t is not None else time.perf_counter()
+    )
+    attempt.session_reset_events = []
+    attempt.c1_step_results = []
+    attempt.c1_ms = None
+    attempt.c1_issued_session_id = ""
+    attempt.challenge_issued_utc = []
+    attempt.defer_session_jsonl = False
+    attempt.time_to_decision_ms = None
+    attempt.session_total_ms = None
+    attempt.identity_median_l2 = None
+    attempt.c2_fields = {}
+    attempt.c2_used_sentence_ids = set()
+    attempt.c1_trigger_reasons = []
+    attempt.c2_trigger_reasons = []
+    attempt.challenge2_status = STAGE_STATUS["challenge2_voice"]
+
+
+def _mark_session_final_decision(attempt: AttemptState) -> None:
+    """Defer session JSONL until reset/shutdown; stamp decision latency from session start."""
+    attempt.defer_session_jsonl = True
+    if not attempt.final_at_utc:
+        attempt.final_at_utc = utc_now_iso()
+    if attempt.time_to_decision_ms is None:
+        t0 = float(getattr(attempt, "session_start_perf", 0.0) or 0.0)
+        if t0 > 0.0:
+            attempt.time_to_decision_ms = round(
+                (time.perf_counter() - t0) * 1000.0,
+                1,
+            )
+
+
+def _flush_session_jsonl(
+    attempt: AttemptState,
+    *,
+    final_decision: str,
+    reason: str,
+    retries: int = 0,
+) -> None:
+    logger = attempt.session_logger
+    if logger is None:
+        return
+    try:
+        t0 = float(getattr(attempt, "session_start_perf", time.perf_counter()))
+        attempt.session_total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        ident = attempt.identity
+        if ident is not None and ident.median_distance is not None:
+            attempt.identity_median_l2 = float(ident.median_distance)
+        logger.write_attempt(
+            attempt,
+            mode=attempt.auth_mode,
+            final_decision=final_decision,
+            reason=reason,
+            retries=int(retries),
+            timeouts=int(attempt.timeout_count),
+            c1_step_results=attempt.c1_step_results,
+        )
+        attempt.defer_session_jsonl = False
+    except Exception as exc:  # noqa: BLE001
+        e2e_print(f"[WARN] session jsonl write failed: {exc}")
 
 
 def _legacy_gallery_cli_in_argv(argv: list[str]) -> bool:
@@ -237,6 +386,7 @@ class AttemptState:
     pose_recenter_count: int = 0
     post_challenge1: bool = False
     expected_identity: str | None = None
+    pre_c1_pad_median: float | None = None
     challenge1_note: str = ""
     recenter_note: str = ""
     challenge2_status: str = STAGE_STATUS["challenge2_voice"]
@@ -253,8 +403,34 @@ class AttemptState:
     distances_in_window: list[tuple[float, str | None]] = field(default_factory=list)
     # Per-eval diagnostic rows for current window (no embeddings / images).
     facenet_eval_diags: list[dict[str, Any]] = field(default_factory=list)
+    # Last valid pre-C1 embeddings of this attempt (in memory only) used as the
+    # self-consistency reference for C1 continuity diagnostics.
+    c1_reference_embeddings: list[list[float]] = field(default_factory=list)
     identity_agg_policy: str = IDENTITY_AGG_MIN
     auth_mode: str = "challenge"
+    c1_always: bool = False
+    c1_steps: int = RESEARCH_C1_N_STEPS
+    c1_planned_instructions: tuple[HeadDirection, ...] | None = None
+    c1_plan_session_id: str = ""
+    c1_issued_session_id: str = ""
+    challenge_issued_utc: list[str] = field(default_factory=list)
+    c1_step_results: list[dict[str, Any]] = field(default_factory=list)
+    c1_ms: float | None = None
+    c1_trigger_reasons: list[str] = field(default_factory=list)
+    c2_trigger_reasons: list[str] = field(default_factory=list)
+    c2_used_sentence_ids: set[int] = field(default_factory=set)
+    c2_fields: dict[str, Any] = field(default_factory=dict)
+    session_id: str = ""
+    session_start_utc: str = ""
+    session_start_perf: float = 0.0
+    session_reset_events: list[dict[str, str]] = field(default_factory=list)
+    timeout_count: int = 0
+    defer_session_jsonl: bool = False
+    time_to_decision_ms: float | None = None
+    session_total_ms: float | None = None
+    identity_median_l2: float | None = None
+    interaction_mode: str = "generic"
+    session_logger: Any = field(default=None, repr=False)
     # Optional observer (CSV log + Webots events); never affects decisions.
     telemetry: Any = field(default=None, repr=False)
     # Last FaceNet eval in this window (detect abrupt L2/norm jumps / dup frames).
@@ -316,6 +492,98 @@ def _draw_progress_bar(
     if fill > 0:
         cv2.rectangle(frame, (x, y), (x + fill, y + height), _BAR_FG, -1)
     cv2.rectangle(frame, (x, y), (x + width, y + height), _WHITE, 1)
+
+
+_LIVE_ENROLL_NAME_MAX_LEN = 48
+
+
+def _live_enroll_name_char_ok(ch: str) -> bool:
+    return bool(ch) and (ch.isalnum() or ch in " _-.")
+
+
+def _draw_live_enroll_name_popup(
+    frame: np.ndarray,
+    *,
+    name: str,
+    error: str = "",
+    cursor_on: bool,
+) -> None:
+    """Modal name entry on the laptop camera window (runner-only; not enrollment HUD)."""
+    h, w = frame.shape[:2]
+    veil = frame.copy()
+    cv2.rectangle(veil, (0, 0), (w, h), (0, 0, 0), -1)
+    cv2.addWeighted(veil, 0.55, frame, 0.45, 0, frame)
+
+    panel_w = min(520, max(280, w - 48))
+    panel_h = 188
+    x0 = (w - panel_w) // 2
+    y0 = (h - panel_h) // 2
+    cv2.rectangle(frame, (x0, y0), (x0 + panel_w, y0 + panel_h), _PANEL, -1)
+    cv2.rectangle(frame, (x0, y0), (x0 + panel_w, y0 + panel_h), _WHITE, 2)
+
+    _put(frame, "Live enrollment - enter name", (x0 + 18, y0 + 32), _WHITE, 0.62, 2)
+    field_y0 = y0 + 52
+    field_y1 = field_y0 + 40
+    cv2.rectangle(frame, (x0 + 16, field_y0), (x0 + panel_w - 16, field_y1), (40, 40, 40), -1)
+    cv2.rectangle(frame, (x0 + 16, field_y0), (x0 + panel_w - 16, field_y1), _AMBER, 1)
+    shown = name if name else " "
+    if cursor_on:
+        shown = f"{name}|"
+    _put(frame, shown, (x0 + 26, field_y1 - 12), _WHITE, 0.58, 2)
+
+    hint = "Enter = start   Esc = cancel   Backspace = delete"
+    _put(frame, hint, (x0 + 18, y0 + panel_h - 52), (180, 180, 180), 0.44, 1)
+    if error:
+        _put(frame, error, (x0 + 18, y0 + panel_h - 26), _RED, 0.48, 2)
+
+
+def prompt_live_enroll_name_on_window(
+    *,
+    cap: Any,
+    window: str,
+    existing_names: set[str],
+    poll_key: Callable[[int], int],
+    interrupt_check: Callable[[], bool],
+) -> str | None:
+    """Block until the operator confirms a live-enroll name or cancels (Esc)."""
+    buffer = next_auto_enroll_name(existing_names)
+    error = ""
+    t0 = time.perf_counter()
+    while not interrupt_check():
+        if preview_window_closed(window):
+            return None
+        ok, frame, _seq = unpack_camera_read(cap.read())
+        if not ok or frame is None:
+            frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        display = frame.copy()
+        cursor_on = (time.perf_counter() - t0) % 1.0 < 0.5
+        _draw_live_enroll_name_popup(
+            display, name=buffer, error=error, cursor_on=cursor_on
+        )
+        cv2.imshow(window, display)
+        key = poll_key(20)
+        if key == 27:
+            return None
+        if key in (13, 10):
+            name = buffer.strip()
+            if not name:
+                name = next_auto_enroll_name(existing_names)
+            if name in existing_names:
+                error = f"Name {name!r} already in gallery"
+                continue
+            return name
+        if key in (8, 127):
+            if buffer:
+                buffer = buffer[:-1]
+            error = ""
+            continue
+        if key == -1:
+            continue
+        ch = chr(key)
+        if _live_enroll_name_char_ok(ch) and len(buffer) < _LIVE_ENROLL_NAME_MAX_LEN:
+            buffer += ch
+            error = ""
+    return None
 
 
 def _draw_hud(
@@ -486,7 +754,7 @@ def _draw_hud(
         0.45,
     )
     y = line(
-        f"Gates: REAL>={FROZEN_PAD_REAL_MIN} SPOOF>={FROZEN_PAD_SPOOF_MIN}",
+        f"Gates: REAL>={AUTH_PAD_REAL_MIN} SPOOF>={FROZEN_PAD_SPOOF_MIN}",
         y,
         _WHITE,
         0.42,
@@ -569,10 +837,62 @@ def _open_camera(args: argparse.Namespace) -> Any:
     return open_session_camera(args)
 
 
-def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> None:
+def _val_decision(decision: E2EDecision | str) -> str:
+    return str(getattr(decision, "value", decision))
+
+
+def _reset_attempt(
+    attempt: AttemptState,
+    pad_buf: FrozenPadWindowBuffer,
+    *,
+    reason: str = "key_reset",
+) -> None:
     tele = attempt.telemetry
+    terminal = attempt.phase in (
+        E2EPhase.ACCEPT,
+        E2EPhase.DENY,
+        E2EPhase.CHALLENGE2_BLOCKED,
+    )
+    if terminal and reason == "key_reset":
+        reason = "decision_done"
+    next_session_id = new_session_id()
+    if getattr(attempt, "defer_session_jsonl", False):
+        evt = make_reset_event(
+            reason=reason,
+            old_session_id=attempt.session_id,
+            new_session_id=next_session_id,
+        )
+        attempt.session_reset_events.append(evt)
+        attempt.log(
+            f"SESSION_RESET reason={reason} "
+            f"old={evt['old_session_id']} new={evt['new_session_id']}"
+        )
+        fd = _val_decision(attempt.last_decision)
+        _flush_session_jsonl(
+            attempt,
+            final_decision=fd,
+            reason=str(attempt.last_reason or reason),
+            retries=int(getattr(tele, "retries", 0) if tele else 0),
+        )
+    elif not terminal and not attempt.final_at_utc:
+        evt = make_reset_event(
+            reason=reason,
+            old_session_id=attempt.session_id,
+            new_session_id=next_session_id,
+        )
+        attempt.session_reset_events.append(evt)
+        attempt.log(
+            f"SESSION_RESET reason={reason} "
+            f"old={evt['old_session_id']} new={evt['new_session_id']}"
+        )
+        _flush_session_jsonl(
+            attempt,
+            final_decision=FINAL_INCOMPLETE,
+            reason=f"reset:{reason}",
+            retries=int(getattr(tele, "retries", 0) if tele else 0),
+        )
     if tele is not None:
-        tele.abandon(attempt, "reset")  # no-op if the attempt already finished
+        tele.abandon(attempt, reason)  # no-op if the attempt already finished
     attempt.phase = E2EPhase.COLLECTING_PAD
     attempt.last_decision = E2EDecision.PENDING
     attempt.last_reason = "reset"
@@ -587,6 +907,7 @@ def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> Non
     attempt.invalid_retries = 0
     attempt.post_challenge1 = False
     attempt.expected_identity = None
+    attempt.pre_c1_pad_median = None
     attempt.challenge1_note = ""
     attempt.recenter_note = ""
     attempt.unsupported_pose_count = 0
@@ -598,9 +919,28 @@ def _reset_attempt(attempt: AttemptState, pad_buf: FrozenPadWindowBuffer) -> Non
     attempt.last_evidence_freshness = "missing"
     attempt.distances_in_window.clear()
     attempt.facenet_eval_diags.clear()
+    attempt.c1_reference_embeddings.clear()
     attempt._prev_facenet_l2 = None
     attempt._prev_facenet_norm = None
     attempt._prev_facenet_frame_seq = None
+    attempt.session_id = next_session_id
+    attempt.session_start_utc = utc_now_iso()
+    attempt.session_start_perf = time.perf_counter()
+    attempt.session_reset_events = []
+    attempt.c1_step_results = []
+    attempt.c1_ms = None
+    attempt.c1_issued_session_id = ""
+    attempt.challenge_issued_utc = []
+    attempt.defer_session_jsonl = False
+    attempt.time_to_decision_ms = None
+    attempt.timeout_count = 0
+    _plan_c1_instructions_for_attempt(attempt)
+    if attempt.c1_planned_instructions:
+        seq = ">".join(d.value for d in attempt.c1_planned_instructions)
+        attempt.log(
+            f"C1 session plan session_id={attempt.session_id} "
+            f"({attempt.auth_mode}): {seq}"
+        )
     pad_buf.reset()
     attempt.log(
         f"attempt reset attempt_id={attempt.attempt_id} "
@@ -674,7 +1014,10 @@ def _apply_pad_route(
         window_end_frame_seq=attempt.frame_seq,
         config=RESEARCH_CONTINUITY,
     )
-    if identity.state == IdentityState.MATCH and not cont.ok:
+    if (
+        identity.state in (IdentityState.MATCH, IdentityState.UNCERTAIN)
+        and not cont.ok
+    ):
         attempt.log(
             f"CONTINUITY_GATE reject status={cont.status} reason={cont.reason} "
             f"n_valid={cont.n_valid} trailing_match={cont.n_trailing_match} "
@@ -692,6 +1035,7 @@ def _apply_pad_route(
             state=IdentityState.UNAVAILABLE,
             threshold=identity.threshold,
             threshold_status=identity.threshold_status,
+            confident_threshold=identity.confident_threshold,
             min_median_disagreement=identity.min_median_disagreement,
             decision_distance=identity.decision_distance,
             agg_policy=identity.agg_policy,
@@ -729,6 +1073,16 @@ def _apply_pad_route(
             f"post_c1_best={identity.best_identity} -> DENY "
             f"({route.reason}; thresholds unchanged)"
         )
+    if attempt.c1_always and attempt.auth_mode not in ("random", "random_voice"):
+        route_pre_always = route
+        route = apply_always_challenge1_route(
+            route, post_challenge1=attempt.post_challenge1
+        )
+        if route is not route_pre_always:
+            attempt.log(
+                f"ALWAYS_C1 ({route_pre_always.decision.value}"
+                f"->{route.decision.value} reason={route.reason})"
+            )
     if attempt.auth_mode == "passive":
         route_pre_passive = route
         route = apply_passive_mode_route(route)
@@ -737,6 +1091,10 @@ def _apply_pad_route(
                 f"PASSIVE_MODE binary deny ({route_pre_passive.decision.value}"
                 f"->{route.decision.value} reason={route.reason})"
             )
+    route = apply_random_cascade_route(
+        route, mode=attempt.auth_mode, identity=identity,
+        expected_identity=attempt.expected_identity, post_challenge1=attempt.post_challenge1,
+    )
     attempt.last_decision = route.decision
     attempt.last_reason = route.reason
     attempt.phase = route.phase
@@ -837,7 +1195,7 @@ def _apply_pad_route(
         E2EDecision.DENY,
         E2EDecision.CHALLENGE2_UNAVAILABLE,
     ):
-        attempt.final_at_utc = utc_now_iso()
+        _mark_session_final_decision(attempt)
         attempt.distances_in_window.clear()
         attempt.facenet_eval_diags.clear()
         attempt._prev_facenet_l2 = None
@@ -845,7 +1203,10 @@ def _apply_pad_route(
         attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
     elif route.decision == E2EDecision.CHALLENGE1_REQUIRED:
+        attempt.c1_trigger_reasons = (["pad_uncertain"] if decision_state == "UNCERTAIN" else []) + (
+            ["identity_uncertain"] if identity.state == IdentityState.UNCERTAIN else [])
         attempt.expected_identity = identity.best_identity
+        attempt.pre_c1_pad_median = median_real
         attempt.distances_in_window.clear()
         attempt.facenet_eval_diags.clear()
         attempt._prev_facenet_l2 = None
@@ -853,8 +1214,33 @@ def _apply_pad_route(
         attempt._prev_facenet_frame_seq = None
         pad_buf.reset()
         attempt.window_index = attempt.windows_completed + 1
+    elif route.decision == E2EDecision.CHALLENGE2_REQUIRED:
+        attempt.c2_trigger_reasons = (["pad_uncertain"] if decision_state == "UNCERTAIN" else []) + (
+            ["identity_uncertain"] if identity.state == IdentityState.UNCERTAIN else [])
+        pad_buf.reset()
     if attempt.telemetry is not None:
         attempt.telemetry.on_route(attempt, route)
+
+
+def _finish_c2_attempt(attempt: AttemptState, result: C2Result) -> None:
+    attempt.c2_fields = result.log_fields()
+    unavailable = result.fail_reason in ('no_voice_enrollment', 'models_unavailable', 'tts_unavailable')
+    route = route_after_challenge2(passed=result.passed, fail_reason=result.fail_reason, unavailable=unavailable)
+    attempt.challenge2_status = 'CHALLENGE2_UNAVAILABLE' if unavailable else 'IMPLEMENTED'
+    attempt.c2_fields['c2_availability'] = attempt.challenge2_status
+    attempt.phase = route.phase
+    # Preserve the unavailable placeholder/status, but record the auth result as DENY.
+    attempt.last_decision = E2EDecision.DENY if unavailable else route.decision
+    attempt.last_reason = route.reason
+    _mark_session_final_decision(attempt)
+    attempt.log(f"C2 decision={attempt.last_decision.value} reason={route.reason} "
+                f"WER={result.wer} speaker={result.speaker_score} lip={result.lipsync_score} "
+                f"error={result.error}")
+    if attempt.telemetry is not None:
+        attempt.telemetry.on_challenge2_result(attempt, result)
+
+
+EXIT_USER_QUIT = 10
 
 
 def run_session(
@@ -874,14 +1260,14 @@ def run_session(
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
-    run_mode = str(getattr(args, "mode", "challenge"))
-    if run_mode == "active":
-        run_mode = "challenge"
+    run_mode_raw = str(getattr(args, "mode", "challenge"))
+    run_mode, c1_always, passive_mode = parse_research_auth_mode(run_mode_raw)
     banner = frozen_pad_banner(identity_agg_policy=identity_agg)
     e2e_print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
     e2e_print(f"[INFO] stages={banner['stages']}")
     e2e_print(
-        f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median REAL>={FROZEN_PAD_REAL_MIN} "
+        f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median auth REAL>={AUTH_PAD_REAL_MIN} "
+        f"(enrollment per-frame REAL>={FROZEN_PAD_REAL_MIN}) "
         f"SPOOF>={FROZEN_PAD_SPOOF_MIN} min_valid={FROZEN_PAD_MIN_VALID}"
     )
     e2e_print(f"[INFO] FaceNet threshold={MATCH_THRESHOLD} ({MATCH_THRESHOLD_STATUS})")
@@ -891,21 +1277,36 @@ def run_session(
     )
     if identity_agg == IDENTITY_AGG_MEDIAN:
         e2e_print(
-            "[INFO] EXPERIMENTAL: MATCH iff median(L2) < 9.0 "
+            "[INFO] EXPERIMENTAL: median(L2) zones MATCH<6.0 / UNCERTAIN<9.0 "
             "(per-frame gallery NN unchanged; threshold still UNVALIDATED)"
         )
     e2e_print(f"[WARN] {KNOWN_LIMITATION}")
     e2e_print(f"[WARN] {FACENET_UNCERTAIN_GAP}")
-    e2e_print("[WARN] Challenge 2 voice: NOT_IMPLEMENTED - never auto-passed")
-    if run_mode == "passive":
+    e2e_print("[INFO] Challenge 2 voice: implemented for random_voice; operating points not calibrated")
+    if passive_mode:
         e2e_print(
             "[INFO] mode=passive: binary ACCEPT only on PAD=REAL + identity=MATCH "
             "(continuity unchanged); all other outcomes DENY (no Challenge 1)"
         )
+    elif run_mode == "fixed":
+        e2e_print(
+            "[INFO] mode=fixed: Challenge 1 on EVERY session after first PAD "
+            "window (including REAL+MATCH); fixed LOOK_LEFT"
+            + (
+                " then LOOK_RIGHT when --c1-steps 2"
+                if int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)) == 2
+                else ""
+            )
+        )
+    elif run_mode in ("random", "random_voice"):
+        e2e_print(
+            f"[INFO] mode={run_mode}: confident pass skips challenges; "
+            "uncertain evidence triggers session-bound random C1"
+        )
     else:
         e2e_print(
-            "[INFO] Challenge 1 only when PAD=UNCERTAIN + FaceNet=MATCH "
-            "(not REAL+MATCH)"
+            "[INFO] Challenge 1 when PAD=UNCERTAIN or FaceNet=UNCERTAIN "
+            "(6.0<=L2<9.0); never on PAD=REAL + FaceNet=MATCH (L2<6.0)"
         )
     recenter_enabled = not bool(getattr(args, "no_post_c1_recenter", False))
     recenter_cfg = PostC1RecenterConfig(
@@ -1027,6 +1428,16 @@ def run_session(
     elif is_robot_camera(getattr(args, "camera", 0)):
         require_robot_ip(args, context="--camera robot")
 
+    # Decision / attempt phrases: robot controller when --robot-voice, else the
+    # same controller over laptop TTS so webcam mode mirrors the robot.
+    decision_voice: RobotVoiceController | None = robot_voice
+    if decision_voice is None and not args.no_tts:
+        decision_voice = RobotVoiceController(
+            LaptopTtsWorker(),
+            detail=str(getattr(args, "robot_voice_detail", "minimal")),
+        )
+        decision_voice.set_gallery_empty(gallery_empty)
+
     prewarm_tts(background=False)
     if profiler.enabled and not use_robot_voice and not args.no_tts:
         e2e_print(f"[INFO] Laptop TTS engine={laptop_tts_engine_name()}")
@@ -1062,6 +1473,11 @@ def run_session(
 
     pad_buf = FrozenPadWindowBuffer()
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    attempt.c1_always = c1_always
+    attempt.c1_steps = int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS))
+    attempt.interaction_mode = str(getattr(args, "interaction_mode", "generic") or "generic")
+    attempt.session_logger = default_session_logger_from_args(args)
+    _init_attempt_session(attempt)
     attempt.neck_center = YansheeNeckCenter.maybe_create(args)
     if robot_voice is not None:
         set_robot_speech_backend(
@@ -1085,11 +1501,21 @@ def run_session(
         label=str(getattr(args, "label", "") or ""),
         sender=sender,
         logger=AttemptLogger(log_dir) if log_dir is not None else None,
-        voice=robot_voice,
+        voice=decision_voice,
     )
     attempt.auth_mode = run_mode
     attempt.telemetry = tele
-    attempt.log("session start")
+    voice_runtime = C2VoiceRuntime(
+        assets=Path(getattr(args, "c2_assets", C2_ASSETS)),
+        device=str(getattr(args, "c2_device", "auto")),
+        model_name=str(getattr(args, "c2_asr_model", "small.en")),
+        mic=getattr(args, "c2_mic", None), speak=not args.no_tts,
+    )
+    _plan_c1_instructions_for_attempt(attempt)
+    attempt.log(
+        f"session start session_id={attempt.session_id} "
+        f"interaction_mode={attempt.interaction_mode}"
+    )
     if sender.enabled:
         attempt.log(
             f"webots sender -> {sender.host}:{sender.port} (non-blocking, drop on failure)"
@@ -1229,6 +1655,13 @@ def run_session(
 
     def _register_shutdown_cleanups() -> None:
         def _flush_telemetry() -> None:
+            if getattr(attempt, "defer_session_jsonl", False):
+                _flush_session_jsonl(
+                    attempt,
+                    final_decision=_val_decision(attempt.last_decision),
+                    reason=str(attempt.last_reason or "session_end"),
+                    retries=int(getattr(tele, "retries", 0)),
+                )
             tele.ensure_finished(attempt)
             tele.abandon(attempt, "session_end")
 
@@ -1283,61 +1716,84 @@ def run_session(
         nonlocal gallery_empty
         if key not in (ord("e"), ord("E")):
             return
-        name = resolve_enroll_name(
-            getattr(args, "enroll_name", ""),
-            set((pipeline.enrollments.get("identities") or {}).keys()),
-        )
-        if not name:
-            return
-        if robot_voice is not None:
-            robot_voice.set_enroll_identity(name)
+        existing = set((pipeline.enrollments.get("identities") or {}).keys())
+        cli_name = (getattr(args, "enroll_name", "") or "").strip()
         if display_loop is not None:
             display_loop.suspend()
-        enroll_speak = (
-            (
-                lambda text, blocking=True: robot_voice.user_speak(  # type: ignore[union-attr]
-                    text, blocking=blocking, attempt_id=attempt.attempt_id
-                )
-            )
-            if robot_voice is not None
-            else speak_instruction
-        )
         try:
+            if cli_name:
+                name = resolve_enroll_name(cli_name, existing)
+            else:
+                name = prompt_live_enroll_name_on_window(
+                    cap=cap,
+                    window=WINDOW,
+                    existing_names=existing,
+                    poll_key=poll_key_code,
+                    interrupt_check=shutdown.stop_event.is_set,
+                )
+            if not name:
+                return
+            if robot_voice is not None:
+                robot_voice.set_enroll_identity(name)
+            enroll_speak = (
+                (
+                    lambda text, blocking=True: robot_voice.user_speak(  # type: ignore[union-attr]
+                        text, blocking=blocking, attempt_id=attempt.attempt_id
+                    )
+                )
+                if robot_voice is not None
+                else speak_instruction
+            )
+
+            def enroll_voice(session):
+                voice_gallery = {"identities": dict(pipeline.enrollments.get("identities") or {})}
+                voice_gallery["identities"][name] = {"embeddings": session.embeddings}
+                voice_index = build_enrollment_index(voice_gallery)
+                return collect_voice_enrollment(name, lambda sentence, enrollment: voice_runtime.run_utterance(
+                    sentence, expected_user=name, gallery=voice_gallery, enrollment_index=voice_index,
+                    cap=cap, window=WINDOW, detector=detector, fasnet=fasnet, facenet=facenet,
+                    poll_key=poll_key_code, stop_check=shutdown.stop_event.is_set,
+                    preprocess=facenet_preprocess, min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                    enrollment=enrollment,
+                ))
+
             ok_enroll, msg = run_live_enroll_loop(
-            cap=cap,
-            window=WINDOW,
-            detector=detector,
-            fasnet=fasnet,
-            facenet=facenet,
-            identity=name,
-            live_path=live_path,
-            poll_key=poll_key_code,
-            interrupt_check=shutdown.stop_event.is_set,
-            min_interval_s=eval_interval_s,
-            on_hold_telemetry=(
-                (lambda: tele.hold_events()) if tele is not None else None
-            ),
-            on_release_telemetry=(
-                (lambda: tele.release_events()) if tele is not None else None
-            ),
-            on_enroll_start=(
-                (lambda: tele.on_enroll_start(attempt, identity=name))
-                if tele is not None
-                else None
-            ),
-            on_enroll_progress=(
-                (lambda c, t, h: tele.on_enroll_progress(attempt, c, t, h))
-                if tele is not None
-                else None
-            ),
-            on_enroll_end=(
-                (lambda ok, reason: tele.on_enroll_end(attempt, ok=ok, reason=reason))
-                if tele is not None
-                else None
-            ),
-            enroll_debug=bool(getattr(args, "enroll_debug", False)),
-            speak_fn=enroll_speak,
-            profiler=profiler if profiler.enabled else None,
+                cap=cap,
+                window=WINDOW,
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                identity=name,
+                live_path=live_path,
+                poll_key=poll_key_code,
+                interrupt_check=shutdown.stop_event.is_set,
+                min_interval_s=eval_interval_s,
+                on_hold_telemetry=(
+                    (lambda: tele.hold_events()) if tele is not None else None
+                ),
+                on_release_telemetry=(
+                    (lambda: tele.release_events()) if tele is not None else None
+                ),
+                on_enroll_start=(
+                    (lambda: tele.on_enroll_start(attempt, identity=name))
+                    if tele is not None
+                    else None
+                ),
+                on_enroll_progress=(
+                    (lambda c, t, h: tele.on_enroll_progress(attempt, c, t, h))
+                    if tele is not None
+                    else None
+                ),
+                on_enroll_end=(
+                    (lambda ok, reason: tele.on_enroll_end(attempt, ok=ok, reason=reason))
+                    if tele is not None
+                    else None
+                ),
+                enroll_debug=bool(getattr(args, "enroll_debug", False)),
+                speak_fn=enroll_speak,
+                profiler=profiler if profiler.enabled else None,
+                turn_phases=(run_mode != "passive"),
+                voice_enroll=enroll_voice,
             )
         finally:
             if display_loop is not None:
@@ -1351,16 +1807,19 @@ def run_session(
             identities = db.get("identities") or {}
             n_emb = sum(identity_embedding_count(db, i) for i in identities)
             gallery_empty = n_emb <= 0
-            if robot_voice is not None:
-                robot_voice.set_gallery_empty(gallery_empty)
+            if decision_voice is not None:
+                decision_voice.set_gallery_empty(gallery_empty)
             e2e_print(
                 f"[INFO] Gallery refreshed after live enroll "
                 f"(identities={len(identities)})"
             )
         else:
             e2e_print(f"[FAIL] Live enroll: {msg}")
-        _reset_attempt(attempt, pad_buf)
+        _reset_attempt(attempt, pad_buf, reason="enroll")
 
+    _finished_sessions: dict[str, float] = {}
+    _last_move_closer_t = -1e9
+    _hit_max_attempts = False
     try:
         while not interrupt.is_set:
             # Terminal phases: wait for R or quit
@@ -1370,7 +1829,21 @@ def run_session(
                 E2EPhase.CHALLENGE2_BLOCKED,
             ):
                 tele.ensure_finished(attempt)  # logs/sends once per attempt
-                ok, frame = cap.read()
+                _max_att = int(getattr(args, "max_attempts", 0) or 0)
+                if _max_att > 0:
+                    if attempt.session_id not in _finished_sessions:
+                        _finished_sessions[attempt.session_id] = time.perf_counter()
+                        e2e_print(
+                            f"[PROTOCOL] try {len(_finished_sessions)}/{_max_att} done"
+                        )
+                    if (
+                        len(_finished_sessions) >= _max_att
+                        and time.perf_counter() - _finished_sessions[attempt.session_id] >= 3.0
+                    ):
+                        _hit_max_attempts = True
+                        shutdown.request_stop("max_attempts")
+                        break
+                ok, frame, _seq = unpack_camera_read(cap.read())
                 _publish_hud(
                     frame_ok=ok and frame is not None,
                     frame=frame if ok else None,
@@ -1379,6 +1852,30 @@ def run_session(
                     WINDOW, preview_window_closed(WINDOW)
                 ):
                     break
+                continue
+
+            if attempt.auth_mode == "random_voice" and attempt.phase == E2EPhase.AWAITING_CHALLENGE2:
+                attempt.phase = E2EPhase.CHALLENGE2_RUNNING
+                binding = attempt.session_id
+                if display_loop is not None:
+                    display_loop.suspend()
+                try:
+                    sentence = pick_challenge_sentence(attempt.expected_identity or "", used=attempt.c2_used_sentence_ids)
+                    result, _ = voice_runtime.run_utterance(
+                        sentence, expected_user=attempt.expected_identity or "",
+                        gallery=pipeline.enrollments, enrollment_index=pipeline.enrollment_index,
+                        cap=cap, window=WINDOW, detector=detector, fasnet=fasnet, facenet=facenet,
+                        poll_key=poll_key_code, stop_check=shutdown.stop_event.is_set,
+                        preprocess=facenet_preprocess, min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                    )
+                    if binding != attempt.session_id:
+                        result = replace(result, passed=False, fail_reason="stale_challenge_response")
+                    _finish_c2_attempt(attempt, result)
+                except Exception as exc:
+                    _finish_c2_attempt(attempt, C2Result(fail_reason="capture_error", error=f"{type(exc).__name__}: {exc}"))
+                finally:
+                    if display_loop is not None:
+                        display_loop.resume()
                 continue
 
             # Launch Challenge 1 when required (never in passive mode)
@@ -1394,6 +1891,8 @@ def run_session(
                 if display_loop is not None:
                     display_loop.suspend()
                 try:
+                    issued_session_id = attempt.session_id
+                    attempt.c1_issued_session_id = issued_session_id
                     c1_timing = ResearchChallenge1Timing(
                         step_timeout_ms=float(args.c1_timeout_ms),
                         baseline_ms=float(args.c1_baseline_ms),
@@ -1414,15 +1913,49 @@ def run_session(
                         interrupt_check=shutdown.stop_event.is_set,
                         stop_event=shutdown.stop_event,
                         n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
-                        on_prompt=lambda i, n, d, seq: tele.on_challenge_prompt(
-                            attempt, i, n, d, seq
+                        instructions=attempt.c1_planned_instructions,
+                        binding_session_id=issued_session_id,
+                        on_prompt=lambda i, n, d, seq: (
+                            attempt.challenge_issued_utc.append(utc_now_iso()),
+                            tele.on_challenge_prompt(attempt, i, n, d, seq),
+                        ),
+                        continuity_probe=(
+                            None
+                            if getattr(args, "no_c1_continuity_diag", False)
+                            else C1ContinuityProbe(
+                                reference_embeddings=list(
+                                    attempt.c1_reference_embeddings
+                                ),
+                                enrollment_index=pipeline.enrollment_index,
+                                expected_identity=attempt.expected_identity,
+                                onnx_fwd=getattr(facenet, "_onnx_fwd", None),
+                                log_fn=lambda m: attempt.log(m),
+                                turned_reference=(((getattr(pipeline, "_enrollments", None) or {}).get("identities") or {}).get(attempt.expected_identity or "", {}) or {}).get("turned_embeddings"),
+                            )
                         ),
                     )
                 finally:
                     if display_loop is not None:
                         display_loop.resume()
+                attempt.c1_ms = round(float(c1.wall_ms), 1)
+                attempt.c1_step_results = list(c1.step_results)
+                if c1_result_is_stale(
+                    binding_session_id=c1.binding_session_id,
+                    current_session_id=attempt.session_id,
+                ):
+                    attempt.phase = E2EPhase.DENY
+                    attempt.last_decision = E2EDecision.DENY
+                    attempt.last_reason = REASON_STALE_C1
+                    _mark_session_final_decision(attempt)
+                    attempt.log(
+                        f"STALE_C1 binding={c1.binding_session_id} "
+                        f"current={attempt.session_id} -> DENY"
+                    )
+                    continue
                 gesture_ok = bool(c1.succeeded_gesture)
                 fail = c1.fail_reason.value if c1.fail_reason else "NONE"
+                if fail == "TIMEOUT":
+                    attempt.timeout_count += 1
                 c1_out = c1.outcome.decision.value if c1.outcome else "None"
                 c1_reason = c1.outcome.reason if c1.outcome else ""
                 attempt.challenge1_note = (
@@ -1442,7 +1975,7 @@ def run_session(
                     attempt.phase = E2EPhase.DENY
                     attempt.last_decision = E2EDecision.DENY
                     attempt.last_reason = "challenge1_cancelled"
-                    attempt.final_at_utc = utc_now_iso()
+                    _mark_session_final_decision(attempt)
                     continue
                 route = route_after_challenge1(
                     succeeded_gesture=gesture_ok,
@@ -1488,11 +2021,11 @@ def run_session(
                         f"post-C1: collecting fresh PAD window #{attempt.window_index}"
                     )
                 elif route.phase == E2EPhase.DENY:
-                    attempt.final_at_utc = utc_now_iso()
+                    _mark_session_final_decision(attempt)
                 continue
 
             with profiler.stage("camera_read"):
-                ok, frame, cam_seq = cap.read()
+                ok, frame, cam_seq = unpack_camera_read(cap.read())
             if not ok or frame is None or not frame_is_usable(frame):
                 camera_state = "waiting_for_frames"
                 _publish_hud(frame_ok=False, frame=frame if ok else None)
@@ -1638,7 +2171,8 @@ def run_session(
                             attempt.phase = E2EPhase.DENY
                             attempt.last_decision = E2EDecision.DENY
                             attempt.last_reason = "pose_recenter_timeout"
-                            attempt.final_at_utc = utc_now_iso()
+                            attempt.timeout_count += 1
+                            _mark_session_final_decision(attempt)
                             attempt.distances_in_window.clear()
                             attempt.facenet_eval_diags.clear()
                             attempt.log(
@@ -1647,6 +2181,24 @@ def run_session(
                             )
                             post_c1_recenter = None
                         # Skip FaceNet/PAD accumulation while recentering.
+                    elif (
+                        collecting
+                        and face_decision == "FACE_OK"
+                        and face_count == 1
+                        and det.faces
+                        and face_too_small_for_enroll(det)
+                    ):
+                        # Too far (same interocular gate as enrollment): no
+                        # decision on a small face; restart the window and ask
+                        # the person to come closer.
+                        if pad_buf.n_frames() > 0:
+                            pad_buf.reset()
+                            attempt.distances_in_window.clear()
+                        if now - _last_move_closer_t >= ENROLL_HINT_COOLDOWN_S:
+                            _last_move_closer_t = now
+                            attempt.log("face too small -> 'move closer' (window restarted)")
+                            if not args.no_tts:
+                                speak_instruction(ENROLL_PHRASE_MOVE_CLOSER)
                     elif (
                         collecting
                         and face_decision == "FACE_OK"
@@ -1761,6 +2313,10 @@ def run_session(
                             assert emb is not None
                             emb_norm = float(ev.embed_norm or 0.0)
                             attempt.last_facenet_embed_norm = emb_norm
+                            if not attempt.post_challenge1:
+                                refs = attempt.c1_reference_embeddings
+                                refs.append(list(emb))
+                                del refs[:-C1_CONT_REF_MAX]
                             match = match_identity(
                                 emb,
                                 pipeline.enrollments,
@@ -1853,9 +2409,9 @@ def run_session(
                                 else:
                                     live_recognized = bool(match.recognized)
                                     live_matched_name = (
-                                        match.best_identity
+                                        match.identity
                                         or match.best_identity_candidate
-                                        or match.identity
+                                        or match.display_name
                                     )
                                     attempt.last_facenet_frame_seq = frame_seq
                                     attempt.last_evidence_freshness = "fresh_valid"
@@ -2036,6 +2592,8 @@ def run_session(
         )
         if profiler.enabled:
             print(profiler.report(), file=sys.stderr)
+    if int(getattr(args, "max_attempts", 0) or 0) > 0 and not _hit_max_attempts:
+        return EXIT_USER_QUIT  # user closed early: protocol wrapper stops
     return 0
 
 
@@ -2115,6 +2673,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Deprecated: ignored; gallery is enrollments_live.json only",
     )
     p.add_argument(
+        "--no-c1-continuity-diag",
+        action="store_true",
+        help="Disable log-only C1 identity-continuity diagnostics (C1_CONT lines)",
+    )
+    p.add_argument(
         "--min-interval-ms",
         type=float,
         default=100.0,
@@ -2125,17 +2688,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable Challenge 1 spoken instructions",
     )
+    p.add_argument("--c2-assets", type=Path, default=C2_ASSETS, help="Local C2 model directory")
+    p.add_argument("--c2-device", choices=["auto", "cuda", "cpu"], default="auto", help="C2 ASR device")
+    p.add_argument("--c2-asr-model", choices=["small.en", "base.en"], default="small.en", help="Local C2 ASR model")
+    p.add_argument("--c2-mic", type=int, default=None, help="C2 microphone device index")
+    p.add_argument(
+        "--max-attempts",
+        type=int,
+        default=0,
+        help="Stop automatically after N finished tries (0 = run until quit).",
+    )
     p.add_argument(
         "--mode",
-        choices=["challenge", "passive", "active"],
+        choices=["challenge", "passive", "active", "fixed", "random", "random_voice"],
         default="challenge",
         help=(
-            "challenge = current behavior (default). active = same as challenge. "
-            "passive = no Challenge 1 "
-            "(NOT IMPLEMENTED YET - rejected at startup)"
+            "Research comparison: passive = no Challenge 1; fixed = Challenge 1 "
+            "every session, fixed LEFT[/RIGHT]; random = uncertain-triggered C1; "
+            "random_voice = C1 then voice if still uncertain; challenge/active = legacy "
+            "(Challenge 1 only when PAD/identity UNCERTAIN)"
         ),
     )
     add_attempt_log_cli_args(p)  # --label, --attempt-log-dir
+    add_session_research_cli_args(p)
     add_live_enroll_cli_args(p)
     p.add_argument(
         "--webots-host",

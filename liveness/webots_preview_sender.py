@@ -187,12 +187,27 @@ class PreviewTap:
     def read(self, *args: Any, **kwargs: Any):
         result = self._cap.read(*args, **kwargs)
         try:
-            ok, frame = result
+            if len(result) >= 3:
+                ok, frame = result[0], result[1]
+            else:
+                ok, frame = result[0], result[1]
             if ok and frame is not None:
                 self._sender.offer(frame)
         except Exception:  # noqa: BLE001
             pass
         return result
+
+    def unwrap(self) -> Any:
+        """The wrapped capture (e.g. LatestFrameReader for fresh-frame reads)."""
+        return self._cap
+
+    def offer(self, frame: Any) -> None:
+        """Offer a frame read directly from ``unwrap()``. Never raises."""
+        try:
+            if frame is not None:
+                self._sender.offer(frame)
+        except Exception:  # noqa: BLE001
+            pass
 
     def __getattr__(self, name: str) -> Any:  # get/set/release/isOpened/...
         return getattr(self._cap, name)

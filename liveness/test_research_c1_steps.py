@@ -17,6 +17,7 @@ from fasnet_liveness import FasNetClass
 from research_e2e_challenge1 import (
     RESEARCH_C1_DIRECTIONS,
     ResearchChallenge1Timing,
+    fixed_instruction_sequence_research,
     run_research_challenge1_interactive,
     sample_instruction_sequence_research,
 )
@@ -52,6 +53,10 @@ class SequenceSamplerTests(unittest.TestCase):
         for n in (0, 3, -1):
             with self.assertRaises(ValueError):
                 sample_instruction_sequence_research(n)
+
+    def test_fixed_sequence_is_deterministic_left_right(self) -> None:
+        self.assertEqual(fixed_instruction_sequence_research(1), (L,))
+        self.assertEqual(fixed_instruction_sequence_research(2), (L, R))
 
 
 class _FirstChoiceRng:
@@ -397,14 +402,67 @@ class SameIdentityGateTests(unittest.TestCase):
 
 
 class CliFlagTests(unittest.TestCase):
-    def test_c1_steps_flag_default_two_and_choices(self) -> None:
+    def test_c1_steps_flag_default_one_and_choices(self) -> None:
         from live_research_e2e_auth import build_arg_parser
 
         p = build_arg_parser()
-        self.assertEqual(p.parse_args([]).c1_steps, 2)
-        self.assertEqual(p.parse_args(["--c1-steps", "1"]).c1_steps, 1)
+        self.assertEqual(p.parse_args([]).c1_steps, 1)
+        self.assertEqual(p.parse_args(["--c1-steps", "2"]).c1_steps, 2)
         with self.assertRaises(SystemExit):
             p.parse_args(["--c1-steps", "3"])
+
+
+class PostC1FusionRouteTests(unittest.TestCase):
+    def test_post_c1_uncertain_match_accepts_with_reason(self) -> None:
+        idn = summarize_identity([(2.58, "Seif")] * 5)
+        r = route_after_pad_window(
+            pad_state="UNCERTAIN", identity=idn, post_challenge1=True
+        )
+        self.assertEqual(r.decision, E2EDecision.ACCEPT)
+        self.assertEqual(r.reason, "post_c1_fusion_gesture_ok_not_spoof_match")
+        self.assertEqual(r.next_action, "accept_face_stage_research_only")
+
+    def test_post_c1_spoof_denies(self) -> None:
+        idn = summarize_identity([(2.58, "Seif")] * 5)
+        r = route_after_pad_window(
+            pad_state="SPOOF", identity=idn, post_challenge1=True
+        )
+        self.assertEqual(r.decision, E2EDecision.DENY)
+
+    def test_post_c1_unknown_identity_denies(self) -> None:
+        idn = summarize_identity([(12.0, "Seif")] * 5)
+        r = route_after_pad_window(
+            pad_state="UNCERTAIN", identity=idn, post_challenge1=True
+        )
+        self.assertEqual(r.decision, E2EDecision.DENY)
+
+    def test_pre_c1_uncertain_match_still_requires_c1(self) -> None:
+        idn = summarize_identity([(2.58, "Seif")] * 5)
+        r = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
+        self.assertEqual(r.decision, E2EDecision.CHALLENGE1_REQUIRED)
+
+    def test_fusion_accept_downgraded_when_identity_differs(self) -> None:
+        idn = summarize_identity([(2.58, "Friend2")] * 5)
+        r = route_after_pad_window(
+            pad_state="UNCERTAIN", identity=idn, post_challenge1=True
+        )
+        self.assertEqual(r.decision, E2EDecision.ACCEPT)
+        out = enforce_same_identity_after_c1(
+            r, identity=idn, expected_identity="Seif", post_challenge1=True
+        )
+        self.assertEqual(out.decision, E2EDecision.DENY)
+        self.assertEqual(out.reason, "identity_changed_after_c1")
+
+    def test_research_config_identity_not_decisive(self) -> None:
+        from research_e2e_challenge1 import research_challenge1_config
+
+        self.assertFalse(research_challenge1_config().reeval_identity_decisive)
+        self.assertEqual(c1mod.RESEARCH_C1_N_STEPS, 1)
+
+    def test_telemetry_default_steps_one(self) -> None:
+        from attempt_telemetry import AttemptTelemetry
+
+        self.assertEqual(AttemptTelemetry().c1_steps, 1)
 
 
 if __name__ == "__main__":

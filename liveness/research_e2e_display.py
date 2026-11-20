@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from research_e2e_pad import FrozenPadWindowBuffer
+from research_e2e_perf import unpack_camera_read
 
 HUD_SNAP_LOCK_TIMEOUT_S = 0.02
 DISPLAY_HANG_TIMEOUT_S = 3.0
@@ -178,7 +179,7 @@ class ResearchDisplayLoop:
             if self._suspend.is_set():
                 time.sleep(0.01)
                 continue
-            ok, frame = self._cap.read()
+            ok, frame, _seq = unpack_camera_read(self._cap.read())
             snap = self._copy_snap()
             if not ok or frame is None:
                 display = np.zeros((480, 640, 3), dtype=np.uint8)

@@ -28,7 +28,7 @@ import numpy as np
 
 from analyze_fasnet_temporal_aggregation import _decide_from_real_mass
 from challenge1_pose import pose_from_landmarks
-from challenge1_tts import speak_instruction
+from challenge1_tts import purge_laptop_speech, speak_instruction
 from facenet_identity import (
     empty_enrollment_db,
     ensure_identity_record,
@@ -36,7 +36,7 @@ from facenet_identity import (
     load_enrollments,
     save_enrollments,
 )
-from research_e2e_perf import LatestFrameReader, read_fresh_frame
+from research_e2e_perf import LatestFrameReader, read_fresh_frame, unpack_camera_read
 from fasnet_liveness import FasNetClass, FasNetResult
 from research_e2e_pad import (
     FROZEN_PAD_REAL_MIN,
@@ -73,7 +73,7 @@ ENROLL_PHRASE_START = "Look at the camera and hold still."
 ENROLL_PHRASE_TURN_LEFT = "Slowly turn your head a little to the left."
 ENROLL_PHRASE_TURN_RIGHT = "Now slowly turn a little to the right."
 ENROLL_PHRASE_CENTER = "Now look straight at the camera."
-ENROLL_PHRASE_SUCCESS = "You are registered. Welcome, {name}."
+ENROLL_PHRASE_SUCCESS = "You are registered. Welcome."
 ENROLL_PHRASE_MOVE_CLOSER = "Please move closer."
 ENROLL_PHRASE_ONE_PERSON = "Only one person, please."
 ENROLL_PHRASE_FACE_CAMERA = "Please face the camera."
@@ -86,6 +86,15 @@ ENROLL_ANCHOR_MAX_WAIT_S = 1.5
 ENROLL_HINT_NONE = ""
 ENROLL_HINT_MOVE_CLOSER = "move_closer"
 ENROLL_HINT_MULTI_FACE = "multi_face"
+ENROLL_HINT_FACE_CAMERA = "face_camera"
+ENROLL_HINT_NO_FACE = "no_face"
+ENROLL_HINT_PERSIST_S = 1.0
+ENROLL_HINT_COOLDOWN_S = 3.0
+LIVE_ENROLL_MAX_ABS_YAW = 0.10
+LIVE_ENROLL_TURN_COUNT_PER_SIDE = 5
+LIVE_ENROLL_TURN_MIN_ABS_YAW = 0.15
+LIVE_ENROLL_TURN_MAX_ABS_YAW = 0.90  # 11-11 live: natural turn 0.64-0.94
+LIVE_ENROLL_TURN_SIDE_TIMEOUT_S = 12.0
 
 
 def live_gallery_enabled(args: argparse.Namespace) -> bool:
@@ -229,6 +238,19 @@ def frame_pad_state_real(
     return True, "ok"
 
 
+def enroll_pose_if_frontal(lm: Any) -> tuple[Any, bool]:
+    """Return (pose or None, is_frontal) for enrollment landmarks."""
+    if lm is None:
+        return None, False
+    try:
+        pose = pose_from_landmarks(np.asarray(lm, dtype=np.float64))
+    except Exception:  # noqa: BLE001
+        return None, False
+    if pose is None:
+        return None, False
+    return pose, abs(float(pose.yaw)) <= LIVE_ENROLL_MAX_ABS_YAW
+
+
 @dataclass
 class EnrollRejectStats:
     """Counts reject buckets for end-of-enrollment summary."""
@@ -264,6 +286,14 @@ class LiveEnrollmentCapture:
     last_reject: str = ""
     reject_stats: EnrollRejectStats = field(default_factory=EnrollRejectStats)
     t0: float = field(default_factory=time.perf_counter)
+    phase: str = "frontal"  # "frontal" | "left" | "right"
+    turned: dict[str, list[list[float]]] = field(
+        default_factory=lambda: {"left": [], "right": []}
+    )
+    turned_yaws: dict[str, list[float]] = field(
+        default_factory=lambda: {"left": [], "right": []}
+    )
+    phase_t0: float = 0.0
 
     @property
     def count(self) -> int:
@@ -311,8 +341,34 @@ class LiveEnrollmentCapture:
             return False
         f0 = det.faces[0]
         lm = getattr(f0, "landmarks", None)
+        pose = enroll_pose_if_frontal(lm)[0]
+        if self.phase == "frontal":
+            if pose is None or abs(float(pose.yaw)) > LIVE_ENROLL_MAX_ABS_YAW:
+                self.last_reject = "not_frontal"
+                self.reject_stats.note(self.last_reject)
+                return False
+            embed_kwargs: dict[str, Any] = {}
+        else:
+            if pose is None:
+                self.last_reject = "turn_too_small"
+                self.reject_stats.note(self.last_reject)
+                return False
+            yaw = float(pose.yaw)
+            sign_ok = yaw > 0 if self.phase == "left" else yaw < 0
+            if abs(yaw) < LIVE_ENROLL_TURN_MIN_ABS_YAW:
+                self.last_reject = "turn_too_small"
+            elif not sign_ok:
+                self.last_reject = "wrong_side"
+            elif abs(yaw) > LIVE_ENROLL_TURN_MAX_ABS_YAW:
+                self.last_reject = "turn_too_far"
+            else:
+                self.last_reject = ""
+            if self.last_reject:
+                self.reject_stats.note(self.last_reject)
+                return False
+            embed_kwargs = {"max_abs_yaw": LIVE_ENROLL_TURN_MAX_ABS_YAW + 0.05}
         emb, aligned, _ms, err = embed_with_scrfd_align(
-            frame_bgr, lm, onnx_fwd=onnx_fwd
+            frame_bgr, lm, onnx_fwd=onnx_fwd, **embed_kwargs
         )
         if emb is None or err:
             self.last_reject = f"scrfd_align:{err or 'failed'}"
@@ -323,8 +379,11 @@ class LiveEnrollmentCapture:
             self.last_reject = f"low_norm:{emb_norm:.3f}<{self.min_embed_norm}"
             self.reject_stats.note(self.last_reject)
             return False
-        if self.embeddings:
-            prev = np.asarray(self.embeddings[-1], dtype=np.float64)
+        phase_list = (
+            self.embeddings if self.phase == "frontal" else self.turned[self.phase]
+        )
+        if phase_list:
+            prev = np.asarray(phase_list[-1], dtype=np.float64)
             cur = np.asarray(emb, dtype=np.float64)
             same_l2 = float(np.linalg.norm(cur - prev))
             if same_l2 < LIVE_ENROLL_SAME_IMAGE_L2:
@@ -336,16 +395,34 @@ class LiveEnrollmentCapture:
                     file=sys.stderr,
                 )
                 return False
-        pose = pose_from_landmarks(lm) if lm is not None else None
-        if pose is not None:
+        if self.phase == "frontal":
             self.yaws.append(float(pose.yaw))
-        self.embeddings.append(list(emb))
+            self.embeddings.append(list(emb))
+            self.last_status = f"accepted {self.count}/{self.target_count}"
+        else:
+            self.turned_yaws[self.phase].append(float(pose.yaw))
+            self.turned[self.phase].append(list(emb))
+            self.last_status = (
+                f"accepted {self.phase} {len(self.turned[self.phase])}/"
+                f"{LIVE_ENROLL_TURN_COUNT_PER_SIDE}"
+            )
         self.last_accept_at = t_now
-        self.last_status = f"accepted {self.count}/{self.target_count}"
         return True
+
+    def phase_done(self) -> bool:
+        if self.phase == "frontal":
+            return self.count >= self.target_count
+        return len(self.turned[self.phase]) >= LIVE_ENROLL_TURN_COUNT_PER_SIDE
 
     def finish_ok(self) -> bool:
         return self.count >= self.target_count
+
+    def all_phases_done(self) -> bool:
+        """True only when frontal AND both turned sides are complete."""
+        return self.finish_ok() and all(
+            len(self.turned[s]) >= LIVE_ENROLL_TURN_COUNT_PER_SIDE
+            for s in ("left", "right")
+        )
 
     def norm_summary(self) -> dict[str, float]:
         if not self.embeddings:
@@ -366,23 +443,42 @@ def save_live_identity_embeddings(
     embeddings: list[list[float]],
     *,
     path: Path,
+    turned_embeddings: dict[str, list[list[float]]] | None = None,
+    voice_data: dict[str, Any] | None = None,
 ) -> None:
     if len(embeddings) < LIVE_ENROLL_TARGET_COUNT:
         raise ValueError(
             f"Refusing partial save: {len(embeddings)} < {LIVE_ENROLL_TARGET_COUNT}"
         )
+    if turned_embeddings is not None:
+        for side in ("left", "right"):
+            n_side = len(turned_embeddings.get(side) or [])
+            if n_side < LIVE_ENROLL_TURN_COUNT_PER_SIDE:
+                raise ValueError(
+                    f"Refusing partial save: turned {side} {n_side} < "
+                    f"{LIVE_ENROLL_TURN_COUNT_PER_SIDE}"
+                )
     db = load_live_enrollments(path)
     identities = db.setdefault("identities", {})
     if identity in identities:
         raise ValueError(f"Identity {identity!r} already in live file")
-    identities[identity] = ensure_identity_record(
-        {
-            "display_name": identity,
-            "embeddings": copy.deepcopy(embeddings),
-            "source_images": [],
-            "image_fingerprints": [],
+    rec: dict[str, Any] = {
+        "display_name": identity,
+        "embeddings": copy.deepcopy(embeddings),
+        "source_images": [],
+        "image_fingerprints": [],
+    }
+    if voice_data is not None:
+        from c2_voice import voice_centroid
+        if voice_centroid(voice_data) is None:
+            raise ValueError("Refusing invalid voice enrollment")
+        rec.update({key: copy.deepcopy(value) for key, value in voice_data.items() if key.startswith('voice_')})
+    if turned_embeddings is not None:
+        rec["turned_embeddings"] = {
+            "left": copy.deepcopy(list(turned_embeddings["left"])),
+            "right": copy.deepcopy(list(turned_embeddings["right"])),
         }
-    )
+    identities[identity] = ensure_identity_record(rec)
     save_enrollments(db, path)
 
 
@@ -393,6 +489,12 @@ def append_enrollment_log(
     norm_summary: dict[str, float],
     yaw_spread: float | None,
     path: Path = DEFAULT_LIVE_ENROLL_LOG_PATH,
+    n_left: int | None = None,
+    n_right: int | None = None,
+    yaw_left_min: float | None = None,
+    yaw_left_max: float | None = None,
+    yaw_right_min: float | None = None,
+    yaw_right_max: float | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     row = {
@@ -403,6 +505,12 @@ def append_enrollment_log(
         "embed_norm_max": norm_summary.get("max"),
         "embed_norm_mean": norm_summary.get("mean"),
         "yaw_spread_rad": yaw_spread,
+        "n_left": n_left,
+        "n_right": n_right,
+        "yaw_left_min": yaw_left_min,
+        "yaw_left_max": yaw_left_max,
+        "yaw_right_min": yaw_right_min,
+        "yaw_right_max": yaw_right_max,
     }
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, separators=(",", ":")) + "\n")
@@ -514,6 +622,9 @@ class EnrollSpeechSequencer:
             return
         self._q.put((phrase, None))
 
+    def idle(self) -> bool:
+        return self._q.unfinished_tasks == 0
+
     def say_and_wait(self, phrase: str) -> None:
         if not phrase:
             return
@@ -562,6 +673,7 @@ def _enroll_debug_line(
         f"faces={det.face_count}/{getattr(det.decision, 'value', det.decision)} "
         f"iod={iod if iod is not None else 'n/a'} yaw={yaw if yaw is not None else 'n/a'} "
         f"pad_ok={pad_ok} pad_native={pad_native} "
+        f"real={fas.real_score_avg if fas.real_score_avg is None else round(float(fas.real_score_avg), 3)} "
         f"accepted={accepted} count={session.count}/{session.target_count} "
         f"reject={session.last_reject or '-'}",
         file=sys.stderr,
@@ -580,6 +692,14 @@ def _spoken_failure_reason(
     ):
         return ENROLL_PHRASE_FACE_CAMERA
     dom = session.reject_stats.dominant()
+    if dom in ("wrong_side", "turn_too_small", "turn_too_far"):
+        return (
+            ENROLL_PHRASE_TURN_LEFT
+            if session.phase == "left"
+            else ENROLL_PHRASE_TURN_RIGHT
+        )
+    if dom == "not_frontal":
+        return ENROLL_PHRASE_FACE_CAMERA
     if dom == "face_too_small" or dom.startswith("low_norm"):
         return ENROLL_PHRASE_MOVE_CLOSER
     if dom.startswith("need 1 face"):
@@ -637,6 +757,67 @@ def enroll_success_line(identity: str) -> str:
     return ENROLL_PHRASE_SUCCESS.format(name=identity)
 
 
+def enroll_hint_for_detection(det: Any, phase: str = "frontal") -> str:
+    n = int(det.face_count)
+    if n == 0:
+        return ENROLL_HINT_NO_FACE
+    if n > 1:
+        return ENROLL_HINT_MULTI_FACE
+    if face_too_small_for_enroll(det):
+        return ENROLL_HINT_MOVE_CLOSER
+    if phase == "frontal" and getattr(det.decision, "value", det.decision) == "FACE_OK":
+        lm = getattr(det.faces[0], "landmarks", None) if det.faces else None
+        if not enroll_pose_if_frontal(lm)[1]:
+            return ENROLL_HINT_FACE_CAMERA
+    return ENROLL_HINT_NONE
+
+
+_ENROLL_HINT_PHRASES = {
+    ENROLL_HINT_NO_FACE: ENROLL_PHRASE_KEEP_IN_VIEW,
+    ENROLL_HINT_MULTI_FACE: ENROLL_PHRASE_ONE_PERSON,
+    ENROLL_HINT_MOVE_CLOSER: ENROLL_PHRASE_MOVE_CLOSER,
+    ENROLL_HINT_FACE_CAMERA: ENROLL_PHRASE_FACE_CAMERA,
+}
+
+
+@dataclass
+class _EnrollHintState:
+    hint: str = ENROLL_HINT_NONE
+    since: float = 0.0
+    last_spoken_at: float | None = None
+
+
+def _maybe_speak_enroll_hint(
+    state: _EnrollHintState,
+    hint: str,
+    now: float,
+    speech: Any,
+    *,
+    started: bool,
+) -> bool:
+    """Speak a hint once it persisted, cooldown elapsed and speech is idle."""
+    if hint != state.hint:
+        state.hint = hint
+        state.since = now
+    if not started or hint == ENROLL_HINT_NONE:
+        return False
+    phrase = _ENROLL_HINT_PHRASES.get(hint)
+    if phrase is None:
+        return False
+    if (now - state.since) < ENROLL_HINT_PERSIST_S:
+        return False
+    if (
+        state.last_spoken_at is not None
+        and (now - state.last_spoken_at) < ENROLL_HINT_COOLDOWN_S
+    ):
+        return False
+    if not speech.idle():
+        return False
+    speech.say(phrase)
+    state.last_spoken_at = now
+    return True
+
+
 def run_live_enroll_loop(
     *,
     cap: Any,
@@ -658,14 +839,23 @@ def run_live_enroll_loop(
     clock: Callable[[], float] = time.perf_counter,
     enroll_debug: bool = False,
     profiler: Any | None = None,
+    turn_phases: bool = True,
+    voice_enroll: Callable[[LiveEnrollmentCapture], tuple[dict[str, Any] | None, str]] | None = None,
 ) -> tuple[bool, str]:
     """
     Voice-guided blocking capture loop. Samples continuously until 15 valid
     embeddings or timeout. Does not use auth-loop FaceNet stages.
+
+    ``turn_phases=False`` (passive mode): save right after the frontal phase;
+    no left/right prompts, no CENTER phrase, no ``turned_embeddings`` key.
     """
     if on_hold_telemetry is not None:
         on_hold_telemetry()
     first_phrase = ENROLL_PHRASE_START
+    try:
+        purge_laptop_speech()
+    except Exception:  # noqa: BLE001
+        pass
     anchor_at: list[float | None] = [None]
     anchor_event = threading.Event()
 
@@ -681,7 +871,12 @@ def run_live_enroll_loop(
         face_count=0, decision=SimpleNamespace(value="NO_FACE"), faces=[]
     )
     last_cam_seq = 0
-    reader = cap if isinstance(cap, LatestFrameReader) else None
+    hint_state = _EnrollHintState()
+    # --webots-preview wraps the reader in PreviewTap: see through it so
+    # enrollment keeps fresh-frame reads, and keep feeding the preview.
+    base_cap = cap.unwrap() if hasattr(cap, "unwrap") else cap
+    reader = base_cap if isinstance(base_cap, LatestFrameReader) else None
+    preview_offer = getattr(cap, "offer", None) if base_cap is not cap else None
     try:
         if on_enroll_start is not None:
             on_enroll_start()
@@ -692,7 +887,7 @@ def run_live_enroll_loop(
         anchor_event.wait(timeout=ENROLL_ANCHOR_MAX_WAIT_S)
         session.t0 = float(anchor_at[0] if anchor_at[0] is not None else clock())
         last_eval = 0.0
-        last_progress_emit = -1
+        last_progress_emit: tuple[str, int] | None = None
         while not interrupt_check():
             if reader is not None:
                 ok, frame, cam_seq, is_new = read_fresh_frame(
@@ -706,8 +901,10 @@ def run_live_enroll_loop(
                         time.sleep(0.01)
                     continue
                 last_cam_seq = cam_seq
+                if preview_offer is not None:
+                    preview_offer(frame)
             else:
-                ok, frame = cap.read()
+                ok, frame, _seq = unpack_camera_read(cap.read())
                 if not ok or frame is None:
                     time.sleep(0.02)
                     continue
@@ -723,11 +920,11 @@ def run_live_enroll_loop(
                 with cm:
                     det = detector.detect(frame)
                 last_det = det
-                hint = ENROLL_HINT_NONE
-                if det.face_count > 1:
-                    hint = ENROLL_HINT_MULTI_FACE
-                elif det.face_count == 1 and face_too_small_for_enroll(det):
-                    hint = ENROLL_HINT_MOVE_CLOSER
+                hint = enroll_hint_for_detection(det, session.phase)
+                _maybe_speak_enroll_hint(
+                    hint_state, hint, now, speech,
+                    started=anchor_at[0] is not None,
+                )
                 if det.face_count == 1 and det.decision.value == "FACE_OK":
                     f0 = det.faces[0]
                     if profiler is not None:
@@ -777,14 +974,54 @@ def run_live_enroll_loop(
                     pad_ok=pad_ok,
                     accepted=accepted,
                 )
+                if session.phase == "frontal":
+                    prog_n, prog_target = session.count, session.target_count
+                else:
+                    prog_n = len(session.turned[session.phase])
+                    prog_target = LIVE_ENROLL_TURN_COUNT_PER_SIDE
+                prog_key = (session.phase, prog_n)
                 if on_enroll_progress is not None and (
-                    session.count != last_progress_emit or hint != ENROLL_HINT_NONE
+                    prog_key != last_progress_emit or hint != ENROLL_HINT_NONE
                 ):
-                    last_progress_emit = session.count
-                    on_enroll_progress(session.count, session.target_count, hint)
-            if session.finish_ok():
+                    last_progress_emit = prog_key
+                    on_enroll_progress(prog_n, prog_target, hint)
+            if session.phase_done():
+                if session.phase == "frontal":
+                    _print_enroll_reject_summary(session)
+                    session.reject_stats = EnrollRejectStats()
+                    if not turn_phases:
+                        break
+                    speech.say_and_wait(ENROLL_PHRASE_TURN_LEFT)
+                    session.phase = "left"
+                    session.phase_t0 = clock()
+                    continue
+                if session.phase == "left":
+                    speech.say_and_wait(ENROLL_PHRASE_TURN_RIGHT)
+                    session.phase = "right"
+                    session.phase_t0 = clock()
+                    session.reject_stats = EnrollRejectStats()
+                    continue
                 break
-            if elapsed >= session.timeout_s:
+            if session.phase != "frontal" and (
+                clock() - session.phase_t0
+            ) >= LIVE_ENROLL_TURN_SIDE_TIMEOUT_S:
+                speech.flush()
+                _print_enroll_reject_summary(session)
+                reason = _spoken_failure_reason(session, last_det)
+                speech.say_and_wait(f"{reason} Please try again.")
+                speech.shutdown(flush_first=False)
+                draw_live_enroll_overlay(display, session, elapsed_s=elapsed)
+                cv2.imshow(window, display)
+                poll_key(1)
+                if on_enroll_end is not None:
+                    on_enroll_end(False, reason)
+                return (
+                    False,
+                    f"timeout in {session.phase} phase: "
+                    f"{len(session.turned[session.phase])}/"
+                    f"{LIVE_ENROLL_TURN_COUNT_PER_SIDE}",
+                )
+            if session.phase == "frontal" and elapsed >= session.timeout_s:
                 speech.flush()
                 _print_enroll_reject_summary(session)
                 reason = _spoken_failure_reason(session, last_det)
@@ -809,7 +1046,7 @@ def run_live_enroll_loop(
                 if on_enroll_end is not None:
                     on_enroll_end(False, "aborted")
                 return False, "aborted (ESC)"
-        if not session.finish_ok():
+        if not (session.all_phases_done() if turn_phases else session.finish_ok()):
             speech.flush()
             _print_enroll_reject_summary(session)
             reason = _spoken_failure_reason(session, last_det)
@@ -819,28 +1056,63 @@ def run_live_enroll_loop(
                 on_enroll_end(False, reason)
             return (
                 False,
-                f"incomplete: {session.count}/{session.target_count} embeddings",
+                f"incomplete: {session.count}/{session.target_count} embeddings "
+                f"(phase={session.phase}, left={len(session.turned['left'])}, "
+                f"right={len(session.turned['right'])})",
             )
-        save_live_identity_embeddings(identity, session.embeddings, path=live_path)
+        speech.flush()
+        if turn_phases:
+            speech.say_and_wait(ENROLL_PHRASE_CENTER)
+        voice_data = None
+        if voice_enroll is not None:
+            voice_data, voice_reason = voice_enroll(session)
+            if voice_data is None:
+                speech.shutdown(flush_first=False)
+                if on_enroll_end is not None:
+                    on_enroll_end(False, voice_reason)
+                return False, f"voice_enrollment_failed:{voice_reason}"
+        save_live_identity_embeddings(
+            identity,
+            session.embeddings,
+            path=live_path,
+            turned_embeddings=session.turned if turn_phases else None,
+            voice_data=voice_data,
+        )
         ns = session.norm_summary()
+        ly, ry = session.turned_yaws["left"], session.turned_yaws["right"]
         append_enrollment_log(
             identity=identity,
             n_embeddings=session.count,
             norm_summary=ns,
             yaw_spread=session.yaw_spread,
+            n_left=len(session.turned["left"]) if turn_phases else None,
+            n_right=len(session.turned["right"]) if turn_phases else None,
+            yaw_left_min=min(ly) if ly else None,
+            yaw_left_max=max(ly) if ly else None,
+            yaw_right_min=min(ry) if ry else None,
+            yaw_right_max=max(ry) if ry else None,
         )
-        speech.flush()
         _print_enroll_reject_summary(session)
         speech.say_and_wait(enroll_success_line(identity))
         speech.shutdown(flush_first=False)
         spread_s = (
             f"{session.yaw_spread:.3f} rad" if session.yaw_spread is not None else "n/a"
         )
-        print(
-            f"[OK] Live enroll {identity!r}: n={session.count} "
-            f"norm_min={ns['min']:.3f} norm_mean={ns['mean']:.3f} "
-            f"yaw_spread={spread_s} -> {live_path}"
-        )
+        if turn_phases:
+            print(
+                f"[OK] Live enroll {identity!r}: n={session.count} "
+                f"norm_min={ns['min']:.3f} norm_mean={ns['mean']:.3f} "
+                f"yaw_spread={spread_s} n_left={len(session.turned['left'])} "
+                f"n_right={len(session.turned['right'])} "
+                f"yaw_left=[{min(ly):.3f},{max(ly):.3f}] "
+                f"yaw_right=[{min(ry):.3f},{max(ry):.3f}] -> {live_path}"
+            )
+        else:
+            print(
+                f"[OK] Live enroll {identity!r} (frontal only): n={session.count} "
+                f"norm_min={ns['min']:.3f} norm_mean={ns['mean']:.3f} "
+                f"yaw_spread={spread_s} -> {live_path}"
+            )
         if on_enroll_end is not None:
             on_enroll_end(True, "saved")
         return True, "saved"

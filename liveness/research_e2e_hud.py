@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from research_e2e_decision import E2EPhase
+from research_e2e_decision import IDENTITY_CONFIDENT_MATCH_L2, E2EPhase
 from research_e2e_pad import FROZEN_PAD_WINDOW_S
 
 # Must match live_enrollment.LIVE_ENROLL_TIMEOUT_S (display only).
@@ -29,12 +29,65 @@ HUD_PANEL = (28, 28, 28)
 HUD_BAR_BG = (60, 60, 60)
 HUD_BAR_FG = (0, 200, 255)
 
+C2_REASON_MESSAGES = {
+    'no_voice_enrollment': 'Voice enrollment is required.',
+    'models_unavailable': 'Voice check is unavailable.',
+    'tts_unavailable': 'Voice prompt is unavailable.',
+    'post_c1_still_uncertain': 'Still uncertain after head movement.',
+    'wrong_words': 'The sentence did not match.',
+    'wrong_speaker': 'Voice not recognized.',
+    'no_lip_sync': 'Lip motion did not match the audio.',
+    'no_speech': 'No clear speech detected.',
+    'timeout': 'Voice response timed out.',
+    'face_evidence_unavailable': 'Face check is unavailable.',
+    'audio_error': 'Microphone recording failed.',
+    'capture_error': 'Voice capture failed.',
+    'analysis_error': 'Voice check failed.',
+    'analysis_timeout': 'Voice check timed out.',
+    'response_before_challenge': 'Voice response started too early.',
+    'identity_mismatch': 'Face not recognized.',
+    'face_lost': 'Please keep your face in view.',
+}
+
 
 def hud_mode_display_label(auth_mode: str) -> str:
     """User-facing mode name (never ``challenge``). CSV/events keep ``challenge``."""
-    if str(auth_mode).strip().lower() == "passive":
+    m = str(auth_mode).strip().lower()
+    if m == "passive":
         return "PASSIVE"
+    if m == "fixed":
+        return "FIXED C1"
+    if m == "random":
+        return "RANDOM C1"
+    if m == "random_voice":
+        return "RANDOM C1 + VOICE"
     return "ACTIVE"
+
+
+def draw_c2_prompt(frame: np.ndarray, *, sentence: str, message: str, enrollment: bool = False) -> None:
+    """C2-only panel, using existing HUD colors/fonts; other screens unchanged."""
+    import cv2
+    h, w = frame.shape[:2]
+    panel_w = min(300, w - 16)
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (8, 8), (8 + panel_w, h - 8), HUD_PANEL, -1)
+    cv2.addWeighted(overlay, .78, frame, .22, 0, frame)
+    title = 'VOICE ENROLLMENT' if enrollment else 'CHALLENGE 2'
+    cv2.putText(frame, title, (20, 44), cv2.FONT_HERSHEY_SIMPLEX, .65, HUD_CHALLENGE, 2, cv2.LINE_AA)
+    cv2.putText(frame, message, (20, 78), cv2.FONT_HERSHEY_SIMPLEX, .45, HUD_WHITE, 1, cv2.LINE_AA)
+    lines, current = [], ''
+    for word in sentence.split():
+        candidate = (current + ' ' + word).strip()
+        if cv2.getTextSize(candidate, cv2.FONT_HERSHEY_SIMPLEX, .55, 1)[0][0] > panel_w - 24 and current:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    for i, line in enumerate(lines):
+        cv2.putText(frame, line, (20, 120 + i * 28), cv2.FONT_HERSHEY_SIMPLEX,
+                    .55, HUD_WHITE, 1, cv2.LINE_AA)
 
 
 def hud_real_person_label(
@@ -69,6 +122,8 @@ def hud_known_person_label(
         if matched_name:
             return matched_name
         return "UNKNOWN"
+    if st == "UNCERTAIN":
+        return f"{matched_name}? (not sure)" if matched_name else "Not sure"
     if st == "UNKNOWN":
         return "UNKNOWN"
     return "-"
@@ -80,9 +135,16 @@ def resolve_hud_identity_state(
     matched_name: str | None,
     live_recognized: bool | None,
     live_matched_name: str | None,
+    live_distance: float | None = None,
 ) -> tuple[str | None, str | None]:
-    """Prefer per-frame live identity during collection; else window summary."""
+    """Prefer per-frame live identity during collection; else window summary.
+
+    A live match at L2 >= IDENTITY_CONFIDENT_MATCH_L2 is shown as UNCERTAIN so
+    the screen agrees with the decision rule.
+    """
     if live_recognized is True:
+        if live_distance is not None and live_distance >= IDENTITY_CONFIDENT_MATCH_L2:
+            return "UNCERTAIN", live_matched_name or matched_name
         return "MATCH", live_matched_name or matched_name
     if live_recognized is False:
         return "UNKNOWN", None
@@ -106,6 +168,8 @@ def plain_language_reason(
     if real_person == "YES" and known_person == "UNKNOWN":
         return "Real person, not recognized"
     r = (reason or "").lower()
+    if r in C2_REASON_MESSAGES:
+        return C2_REASON_MESSAGES[r]
     if gallery_empty and "identity_unavailable" in r:
         return HUD_EMPTY_GALLERY_HINT
     if phase == E2EPhase.ACCEPT or r in ("joint_confident_real_and_match",):
@@ -261,6 +325,7 @@ def build_simple_hud_model(
         matched_name=matched_name,
         live_recognized=live_recognized,
         live_matched_name=live_matched_name,
+        live_distance=live_distance,
     )
     real_l = hud_real_person_label(
         pad_state=pad_state,

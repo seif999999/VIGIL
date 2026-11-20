@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from attempt_logger import (
     DENY_CHALLENGE_FAIL,
@@ -41,7 +41,8 @@ PHRASE_EMPTY_GALLERY = (
 
 
 def enroll_success_phrase(identity: str) -> str:
-    return f"You are registered. Welcome, {speech_display_name(identity)}."
+    _ = identity  # no names/ids spoken (Seif, 2026-11-10)
+    return "You are registered. Welcome."
 
 
 def map_enrollment_phrase(text: str, *, identity: str = "") -> str:
@@ -95,12 +96,37 @@ def deny_phrase(
     return PHRASE_ACCESS_DENIED
 
 
+class LaptopTtsWorker:
+    """Laptop stand-in for ``RobotTtsWorker`` so webcam mode speaks the same
+    decision / attempt phrases as the robot (laptop = robot simulation)."""
+
+    def __init__(self, speak_fn: Callable[..., None] | None = None) -> None:
+        if speak_fn is None:
+            from challenge1_tts import speak_laptop_only
+
+            speak_fn = speak_laptop_only
+        self._speak_fn = speak_fn
+
+    def set_attempt_id(self, attempt_id: str | None) -> None:
+        _ = attempt_id
+
+    def speak(
+        self, text: str, *, blocking: bool = False, attempt_id: str | None = None
+    ) -> None:
+        _ = attempt_id
+        if text:
+            self._speak_fn(text, blocking=blocking)
+
+    def shutdown(self, **_: Any) -> None:
+        return None
+
+
 class RobotVoiceController:
     """Consumes the same lifecycle points as ``AttemptTelemetry``."""
 
     def __init__(
         self,
-        worker: RobotTtsWorker,
+        worker: RobotTtsWorker | LaptopTtsWorker,
         *,
         detail: str = "minimal",
         enroll_identity: str = "",
@@ -151,16 +177,7 @@ class RobotVoiceController:
         self._spoken_final.add(key)
         fd = (final_decision or "").upper()
         if fd == "ACCEPT":
-            ident = getattr(attempt, "identity", None)
-            name = ""
-            if ident is not None:
-                name = (
-                    getattr(ident, "best_identity", None)
-                    or getattr(ident, "identity", None)
-                    or ""
-                )
-            name = speech_display_name(str(name or "user"))
-            phrase = f"Access granted. Welcome, {name}."
+            phrase = "Access granted. Welcome."
             self._worker.speak(phrase, blocking=False, attempt_id=aid)
             return
         if fd in ("DENY", "CHALLENGE2_UNAVAILABLE"):

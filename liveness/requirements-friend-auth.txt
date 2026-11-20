@@ -21,3 +21,4 @@ onnxruntime>=1.16
 # Required only to (re)export DeepFace FaceNet-128 → ONNX (same weights as TF):
 tf2onnx>=1.16
 onnx>=1.14
+pywin32; sys_platform == "win32"

@@ -47,7 +47,7 @@ def _deny_full_variants() -> list[tuple[str, str]]:
 
 
 def build_voice_catalog() -> tuple[VoiceCatalogEntry, ...]:
-    accept_tpl = "Access granted. Welcome, <name>."
+    accept_tpl = "Access granted. Welcome."
     enroll_ok_tpl = enroll_success_phrase("<name>")
     entries: list[VoiceCatalogEntry] = [
         VoiceCatalogEntry(
@@ -76,7 +76,7 @@ def build_voice_catalog() -> tuple[VoiceCatalogEntry, ...]:
         ),
         VoiceCatalogEntry(
             accept_tpl,
-            "Final ACCEPT (matched identity spoken via speech_display_name)",
+            "Final ACCEPT (no name spoken)",
             True,
             True,
             "challenge, passive",
@@ -185,7 +185,7 @@ def render_robot_voice_script_md() -> str:
             "2. Please look at the camera.",
             "3. PAD collection / routing (silent).",
             "4. On RETRY: Please look at the camera.",
-            "5. On UNCERTAIN+MATCH: Challenge 1 — Look left / Look right (per `--c1-steps`).",
+            "5. On PAD UNCERTAIN or identity UNCERTAIN: Challenge 1 — Look left / Look right (per `--c1-steps`).",
             "6. Optional recenter: I cannot see you clearly…",
             "7. Final ACCEPT or DENY phrase (once per attempt).",
             "",

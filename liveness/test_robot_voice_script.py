@@ -74,7 +74,7 @@ class RobotVoiceScriptTests(unittest.TestCase):
             PHRASE_ACCESS_DENIED,
             PHRASE_CANNOT_SEE,
             PHRASE_EMPTY_GALLERY,
-            "Access granted. Welcome, <name>.",
+            "Access granted. Welcome.",
             enroll_success_phrase("<name>"),
             "Look left",
             "Look right",

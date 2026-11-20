@@ -47,7 +47,7 @@ class AttemptTelemetry:
         self,
         *,
         mode: str = "challenge",
-        c1_steps: int | None = 2,
+        c1_steps: int | None = 1,
         label: str = "",
         sender: WebotsDecisionSender | None = None,
         logger: AttemptLogger | None = None,
@@ -139,7 +139,7 @@ class AttemptTelemetry:
                 return
             if decision == "RETRY":
                 self.retries += 1
-            if decision in ("RETRY", "CHALLENGE1_REQUIRED"):
+            if decision in ("RETRY", "CHALLENGE1_REQUIRED", "CHALLENGE2_REQUIRED"):
                 self._emit(
                     EVENT_DECISION,
                     attempt,
@@ -152,6 +152,13 @@ class AttemptTelemetry:
                 )
         except Exception:  # noqa: BLE001
             pass
+
+    def on_challenge2_result(self, attempt: Any, result: Any) -> None:
+        """Record C2 diagnostics and reuse the existing final voice/log path."""
+        self._emit(EVENT_CHALLENGE_RESULT, attempt, challenge=2,
+                   passed=bool(result.passed), fail_reason=str(result.fail_reason),
+                   **result.log_fields())
+        self.ensure_finished(attempt)
 
     def on_challenge_prompt(
         self,
@@ -287,5 +294,37 @@ class AttemptTelemetry:
                     reason=reason,
                 )
                 self.logger.write(rec)
+            self._write_session_jsonl(attempt, final_decision, reason, duration)
         except Exception:  # noqa: BLE001
             pass
+
+    def _write_session_jsonl(
+        self, attempt: Any, final_decision: str, reason: str, duration_s: float
+    ) -> None:
+        if getattr(attempt, "defer_session_jsonl", False):
+            return
+        logger = getattr(attempt, "session_logger", None)
+        if logger is None:
+            return
+        try:
+            attempt.time_to_decision_ms = round(float(duration_s) * 1000.0, 1)
+            ident = getattr(attempt, "identity", None)
+            if ident is not None and getattr(ident, "median_distance", None) is not None:
+                attempt.identity_median_l2 = float(ident.median_distance)
+            attempt.session_total_ms = round(
+                (self._clock() - float(getattr(attempt, "session_start_perf", self._t0)))
+                * 1000.0,
+                1,
+            )
+            timeouts = int(getattr(attempt, "timeout_count", 0))
+            logger.write_attempt(
+                attempt,
+                mode=self.mode,
+                final_decision=final_decision,
+                reason=reason,
+                retries=self.retries,
+                timeouts=timeouts,
+                c1_step_results=getattr(attempt, "c1_step_results", None),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] session jsonl write failed: {exc}", flush=True)

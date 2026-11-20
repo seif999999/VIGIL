@@ -10,7 +10,8 @@ evidence" is never counted as a spoof detection:
     spoof             PAD said SPOOF (reason ``pad_spoof``)
     unknown_identity  FaceNet confidently UNKNOWN (``unknown_identity``)
     no_face           PAD INVALID/ERROR or passive no usable face (``no_face``)
-    uncertain         passive PAD=UNCERTAIN (``passive_pad_uncertain``)
+    uncertain         passive PAD/identity UNCERTAIN (``passive_pad_uncertain``,
+                      ``passive_identity_uncertain``, ``passive_joint_uncertain``)
     challenge_fail    Challenge 1 failed, or C2 unavailable after C1
     other             anything else (e.g. identity_unavailable, pose recenter)
 
@@ -20,6 +21,7 @@ Pure logging: no thresholds, no pipeline imports, no image/embedding data.
 from __future__ import annotations
 
 import csv
+import json
 import threading
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
@@ -63,7 +65,12 @@ def classify_deny_kind(final_decision: str, reason: str) -> str:
     r = (reason or "").lower()
     if r == "pad_spoof" or r.startswith("challenge1_spoof"):
         return DENY_SPOOF
-    if r == "passive_pad_uncertain":
+    if r in (
+        "passive_pad_uncertain",
+        "passive_identity_uncertain",
+        "passive_joint_uncertain",
+        "post_c1_still_uncertain",
+    ):
         return DENY_UNCERTAIN
     if r in ("unknown_identity", "identity_changed_after_c1"):
         return DENY_UNKNOWN_IDENTITY
@@ -72,6 +79,10 @@ def classify_deny_kind(final_decision: str, reason: str) -> str:
     if r.startswith("challenge1_failed") or "challenge_2_not_implemented" in r:
         return DENY_CHALLENGE_FAIL
     if fd == "CHALLENGE2_UNAVAILABLE":
+        return DENY_CHALLENGE_FAIL
+    if r in ('wrong_words', 'wrong_speaker', 'no_lip_sync', 'no_speech', 'timeout',
+             'no_voice_enrollment', 'models_unavailable', 'tts_unavailable', 'analysis_error',
+             'analysis_timeout', 'audio_error', 'capture_error', 'response_before_challenge'):
         return DENY_CHALLENGE_FAIL
     return DENY_OTHER
 
@@ -97,6 +108,38 @@ class AttemptRecord:
     duration_s: float | str = ""
     webots_connected: bool | str = ""
     scenario_label: str = ""
+    pre_c1_pad_median: float | str = ""
+    post_c1_pad_median: float | str = ""
+    c1_trigger_reasons: str = ""
+    c2_trigger_reasons: str = ""
+    c2_triggered: bool = False
+    c2_passed: bool = False
+    c2_sentence_id: Any = ""
+    c2_sentence: str = ""
+    c2_issued_utc: str = ""
+    c2_response_start_utc: str = ""
+    c2_response_end_utc: str = ""
+    c2_asr_text: str = ""
+    c2_wer: Any = ""
+    c2_speaker_score: Any = ""
+    c2_speaker_best_other: Any = ""
+    c2_speaker_best_other_score: Any = ""
+    c2_lipsync_score: Any = ""
+    c2_lipsync_lag_ms: Any = ""
+    c2_speech_ms: int = 0
+    c2_pad_median: Any = ""
+    c2_l2_median: Any = ""
+    c2_words_ok: bool = False
+    c2_speaker_ok: bool = False
+    c2_lipsync_ok: bool = False
+    c2_face_ok: bool = False
+    c2_timings_ms: str = ""
+    c2_ms: Any = ""
+    c2_fail_reason: str = ""
+    c2_error: str = ""
+    c2_decision: str = ""
+    c2_availability: str = ""
+    c2_threshold_status: str = ""
 
 
 COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(AttemptRecord))
@@ -193,7 +236,7 @@ def record_from_attempt(
     )
     rs = reason if reason is not None else str(getattr(attempt, "last_reason", ""))
     ident = getattr(attempt, "identity", None)
-    return AttemptRecord(
+    record = AttemptRecord(
         timestamp=utc_now_iso(),
         attempt_id=str(getattr(attempt, "attempt_id", "")),
         mode=mode,
@@ -213,7 +256,19 @@ def record_from_attempt(
         duration_s=_round(duration_s, 2),
         webots_connected=bool(webots_connected),
         scenario_label=scenario_label,
+        pre_c1_pad_median=_round(getattr(attempt, "pre_c1_pad_median", None), 4),
+        post_c1_pad_median=(
+            _round(getattr(attempt, "pad_median", None), 4)
+            if getattr(attempt, "post_challenge1", False)
+            else ""
+        ),
     )
+    for name, value in (getattr(attempt, "c2_fields", {}) or {}).items():
+        if name in COLUMNS and name.startswith('c2_'):
+            setattr(record, name, json.dumps(value, sort_keys=True) if isinstance(value, (dict, list)) else _none_to_blank(value))
+    record.c1_trigger_reasons = json.dumps(getattr(attempt, 'c1_trigger_reasons', []))
+    record.c2_trigger_reasons = json.dumps(getattr(attempt, 'c2_trigger_reasons', []))
+    return record
 
 
 class AttemptLogger:
@@ -227,6 +282,32 @@ class AttemptLogger:
         d = (when or datetime.now(timezone.utc)).strftime("%Y%m%d")
         return self.log_dir / f"attempts_{d}.csv"
 
+    @staticmethod
+    def _header_matches(path: Path) -> bool:
+        try:
+            with path.open("r", newline="", encoding="utf-8") as f:
+                first = next(csv.reader(f), [])
+        except OSError:
+            return False
+        return tuple(first) == COLUMNS
+
+    def _compatible_path(self, path: Path) -> Path:
+        """Never append to a CSV whose header differs from COLUMNS.
+
+        A mismatching existing file is left untouched; rows go to
+        ``<stem>_2.csv`` (next free suffix, or the first matching one).
+        """
+        if not path.exists() or path.stat().st_size == 0:
+            return path
+        if self._header_matches(path):
+            return path
+        n = 2
+        while True:
+            cand = path.with_name(f"{path.stem}_{n}{path.suffix}")
+            if not cand.exists() or cand.stat().st_size == 0 or self._header_matches(cand):
+                return cand
+            n += 1
+
     def write(self, record: AttemptRecord, *, when: datetime | None = None) -> Path:
         path = self.path_for(when)
         row = asdict(record)
@@ -234,6 +315,7 @@ class AttemptLogger:
             row["timestamp"] = utc_now_iso()
         with self._lock:
             self.log_dir.mkdir(parents=True, exist_ok=True)
+            path = self._compatible_path(path)
             new_file = not path.exists() or path.stat().st_size == 0
             with path.open("a", newline="", encoding="utf-8") as f:
                 w = csv.DictWriter(f, fieldnames=COLUMNS)

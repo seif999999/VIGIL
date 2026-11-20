@@ -13,6 +13,15 @@ from typing import Any, Callable, Iterator
 CAMERA_STALL_TIMEOUT_S = 1.0
 
 
+def unpack_camera_read(result: tuple[Any, ...]) -> tuple[bool, Any, int]:
+    """``LatestFrameReader.read()`` returns three values; plain captures return two."""
+    if len(result) >= 3:
+        ok, frame, seq = result[0], result[1], result[2]
+        return bool(ok), frame, int(seq or 0)
+    ok, frame = result[0], result[1]
+    return bool(ok), frame, 0
+
+
 def _pct(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -143,8 +152,8 @@ class SessionProfiler:
             100.0 * self._dup_reads / self._read_count if self._read_count else 0.0
         )
         lines.append(
-            f"[PROFILE] eval_fps≈{eval_hz:.1f} (auth windows only) "
-            f"display_fps≈{disp_hz:.1f} "
+            f"[PROFILE] eval_fps~{eval_hz:.1f} (auth windows only) "
+            f"display_fps~{disp_hz:.1f} "
             f"camera_dup_reads={self._dup_reads}/{self._read_count} ({dup_pct:.0f}%) "
             f"stale_seq_skips={self._stale_seq_skips}"
         )

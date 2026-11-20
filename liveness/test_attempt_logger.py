@@ -204,17 +204,51 @@ class AttemptLoggerTests(unittest.TestCase):
             self.assertEqual(rows[1][COLUMNS.index("attempt_id")], "a1")
             self.assertEqual(rows[2][COLUMNS.index("mode")], "passive")
 
+    def test_header_mismatch_writes_to_suffixed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lg = AttemptLogger(Path(td))
+            when = datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc)
+            old = lg.path_for(when)
+            old.write_text("timestamp,attempt_id\nt,old\n", encoding="utf-8")
+            p1 = lg.write(AttemptRecord(attempt_id="n1"), when=when)
+            p2 = lg.write(AttemptRecord(attempt_id="n2"), when=when)
+            self.assertEqual(p1.name, "attempts_20261030_2.csv")
+            self.assertEqual(p2, p1)
+            self.assertEqual(
+                old.read_text(encoding="utf-8"), "timestamp,attempt_id\nt,old\n"
+            )
+            with p1.open(newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(tuple(rows[0]), COLUMNS)
+            self.assertEqual(len(rows), 3)
+
+    def test_pre_post_c1_pad_median_columns(self) -> None:
+        a = SimpleNamespace(
+            attempt_id="x", pad_median=0.87654, pre_c1_pad_median=0.91234,
+            post_challenge1=True,
+        )
+        rec = record_from_attempt(a, mode="challenge", c1_steps=1)
+        self.assertEqual(rec.pre_c1_pad_median, 0.9123)
+        self.assertEqual(rec.post_c1_pad_median, 0.8765)
+        b = SimpleNamespace(attempt_id="y", pad_median=0.9, post_challenge1=False)
+        rec = record_from_attempt(b, mode="challenge", c1_steps=1)
+        self.assertEqual(rec.pre_c1_pad_median, "")
+        self.assertEqual(rec.post_c1_pad_median, "")
+
     def test_columns_match_spec(self) -> None:
         self.assertEqual(
-            COLUMNS,
+            COLUMNS[:21],
             (
                 "timestamp", "attempt_id", "mode", "c1_steps", "final_decision",
                 "deny_kind", "reason", "windows", "pad_state", "pad_median",
                 "identity_state", "matched_id", "decision_L2", "c1_sequence",
                 "c1_result", "retries", "duration_s", "webots_connected",
-                "scenario_label",
+                "scenario_label", "pre_c1_pad_median", "post_c1_pad_median",
             ),
         )
+        from c2_voice import C2_LOG_DEFAULTS
+        self.assertEqual(set(COLUMNS[21:]), {'c1_trigger_reasons', 'c2_trigger_reasons', *C2_LOG_DEFAULTS})
+        self.assertEqual(len(COLUMNS), len(set(COLUMNS)))
 
     def test_creates_dir_and_fills_timestamp(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -410,5 +410,66 @@ class SessionFlowTests(unittest.TestCase):
         self.assertEqual(o.challenge_1_status, "REQUIRED_NOT_IMPLEMENTED")
 
 
+class ReevalIdentityNotDecisiveTests(unittest.TestCase):
+    _UNK = IdentityMatch(
+        False, None, "Other", 10.0, {"Other": 10.0}, 9.0, "UNVALIDATED", 128, 1.0
+    )
+
+    def _sess(self, decisive: bool) -> Challenge1Session:
+        sess = Challenge1Session(
+            (HeadDirection.LOOK_LEFT,),
+            config=Challenge1Config(reeval_identity_decisive=decisive),
+            clock=FakeClock(),
+        )
+        sess.phase = Challenge1Phase.REEVAL
+        return sess
+
+    def _submit(self, sess, *, live, cls, ident):
+        fas = FasNetResult(cls != FasNetClass.SPOOF, 0.9, cls, 1.0, (0, 0, 10, 10), None)
+        return sess.submit_reeval(
+            auth_liveness=live,
+            fasnet=fas,
+            identity=ident,
+            face_count=1,
+            base_outcome=AuthOutcome(AuthDecision.DENY, "x", 1, "REAL", False, None),
+        )
+
+    def test_default_decisive_true(self) -> None:
+        self.assertTrue(Challenge1Config().reeval_identity_decisive)
+
+    def test_not_decisive_unrecognized_gesture_ok(self) -> None:
+        sess = self._sess(False)
+        out = self._submit(
+            sess, live=FasNetLivenessState.REAL, cls=FasNetClass.REAL, ident=self._UNK
+        )
+        self.assertTrue(out.succeeded_gesture)
+        self.assertEqual(sess.fail_reason, Challenge1FailReason.INSUFFICIENT_EVIDENCE)
+        self.assertEqual(out.outcome.decision, AuthDecision.CHALLENGE_REQUIRED)
+        self.assertEqual(out.outcome.reason, "challenge_2_required")
+
+    def test_not_decisive_identity_none_gesture_ok(self) -> None:
+        sess = self._sess(False)
+        out = self._submit(
+            sess, live=FasNetLivenessState.REAL, cls=FasNetClass.REAL, ident=None
+        )
+        self.assertTrue(out.succeeded_gesture)
+
+    def test_decisive_unrecognized_unknown_identity(self) -> None:
+        sess = self._sess(True)
+        out = self._submit(
+            sess, live=FasNetLivenessState.REAL, cls=FasNetClass.REAL, ident=self._UNK
+        )
+        self.assertFalse(out.succeeded_gesture)
+        self.assertEqual(sess.fail_reason, Challenge1FailReason.UNKNOWN_IDENTITY)
+
+    def test_not_decisive_spoof_still_fails(self) -> None:
+        sess = self._sess(False)
+        out = self._submit(
+            sess, live=FasNetLivenessState.SPOOF, cls=FasNetClass.SPOOF, ident=self._UNK
+        )
+        self.assertFalse(out.succeeded_gesture)
+        self.assertEqual(sess.fail_reason, Challenge1FailReason.SPOOF)
+
+
 if __name__ == "__main__":
     unittest.main()

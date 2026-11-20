@@ -26,9 +26,11 @@ class TestContinuityGate(unittest.TestCase):
         self.assertFalse(cont.ok)
         self.assertEqual(cont.status, "insufficient_valid")
 
-        # Without continuity, min agg would MATCH on the single distance.
+        # Without continuity, min agg would still recognize (UNCERTAIN zone,
+        # 6.0 <= 7.92 < 9.0) on the single distance.
         idn = summarize_identity([(7.92, "Seif")])
-        self.assertEqual(idn.state, IdentityState.MATCH)
+        self.assertEqual(idn.state, IdentityState.UNCERTAIN)
+        self.assertTrue(idn.recognized)
         # With forced UNAVAILABLE (as live_research applies), DENY.
         blocked = summarize_identity([])  # empty after continuity / no valid trail
         self.assertEqual(blocked.state, IdentityState.UNAVAILABLE)

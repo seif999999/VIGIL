@@ -155,9 +155,9 @@ class PassiveRunnerTelemetryTests(unittest.TestCase):
         return out
 
     def test_uncertain_match_denies_with_minimal_webots_events(self) -> None:
-        self.attempt.distances_in_window = [(6.0, "Seif")] * 5
+        self.attempt.distances_in_window = [(5.0, "Seif")] * 5
         self.attempt.facenet_eval_diags = [
-            {"frame_seq": i + 1, "l2": 6.0, "cand": "Seif"} for i in range(5)
+            {"frame_seq": i + 1, "l2": 5.0, "cand": "Seif"} for i in range(5)
         ]
         self.attempt.frame_seq = 5
         _apply_pad_route(

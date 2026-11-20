@@ -222,6 +222,35 @@ class TapTests(unittest.TestCase):
         sender.offer.side_effect = RuntimeError("boom")
         self.assertIs(PreviewTap(cap, sender).read()[1], fr)
 
+    def test_unwrap_and_offer(self) -> None:
+        cap = MagicMock()
+        sender = MagicMock()
+        tap = PreviewTap(cap, sender)
+        self.assertIs(tap.unwrap(), cap)
+        fr = frame()
+        tap.offer(fr)
+        sender.offer.assert_called_once_with(fr)
+        sender.offer.side_effect = RuntimeError("boom")
+        tap.offer(fr)  # never raises
+        tap.offer(None)
+
+    def test_wrapped_latest_reader_is_seen_through(self) -> None:
+        """Regression 11-11: C1 crashed with --webots-preview (3-tuple read)."""
+        from research_e2e_perf import LatestFrameReader, read_fresh_frame
+
+        src = MagicMock()
+        src.read.return_value = (True, frame())
+        reader = LatestFrameReader(src)
+        try:
+            tap = PreviewTap(reader, MagicMock())
+            base = tap.unwrap() if hasattr(tap, "unwrap") else tap
+            self.assertIsInstance(base, LatestFrameReader)
+            ok, fr, seq, _new = read_fresh_frame(base, 0, wait=True)
+            self.assertTrue(ok)
+            self.assertIsNotNone(fr)
+        finally:
+            reader.release() if hasattr(reader, "release") else None
+
     def test_delegates_other_attributes(self) -> None:
         cap = MagicMock()
         cap.get.return_value = 42
@@ -258,6 +287,7 @@ class RunnerIntegrationTests(unittest.TestCase):
 
         base = dict(
             enrollment_db=MagicMock(), camera=0, min_interval_ms=0.0, no_tts=True,
+            attempt_log_dir=None,
             c1_timeout_ms=18000.0, c1_baseline_ms=700.0, c1_hold_ms=400.0,
             c1_post_speech_pause_s=0.0, facenet_window_agg=IDENTITY_AGG_MIN,
             facenet_diag_opencv=False, facenet_diag_capture_dir=None,

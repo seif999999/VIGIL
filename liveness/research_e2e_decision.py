@@ -4,32 +4,38 @@ NON-NEGOTIABLE thesis rule:
   Challenge 1 triggers ONLY when the combined assessment is UNCERTAIN —
   never when FasNet is confidently REAL and FaceNet is a confident MATCH.
 
-PAD (FasNet): frozen 5s median REAL-class mass @ 0.95 / SPOOF @ 0.85 / min_valid=5
-  → REAL | SPOOF | UNCERTAIN | INVALID | ERROR
+PAD (FasNet): frozen 5s median REAL-class mass, auth REAL >= 0.99 (all modes;
+  enrollment per-frame check stays 0.95) / SPOOF @ 0.85 / min_valid=5
+  -> REAL | SPOOF | UNCERTAIN | INVALID | ERROR
 
-Identity (FaceNet): existing binary MATCH_THRESHOLD 9.0 only (UNVALIDATED)
-  → MATCH (distance < 9.0) | UNKNOWN (distance >= 9.0) | UNAVAILABLE
+Identity (FaceNet), window decision distance d (active agg policy):
+  d < 7.0        -> MATCH      (confident; OPERATING_POINT_NOT_CALIBRATED)
+  7.0 <= d < 9.0 -> UNCERTAIN  (operating point chosen, NOT calibrated)
+  d >= 9.0       -> UNKNOWN    (MATCH_THRESHOLD 9.0 unchanged)
+  no usable FaceNet -> UNAVAILABLE
   Per-frame gallery match remains min L2 to enrolled embeddings.
-  Window aggregation default = min-over-time; optional research
-  ``median`` policy compares median(L2) to 9.0 instead.
-  There is NO calibrated identity UNCERTAIN zone yet. Do not invent
-  gray-zone thresholds. Do not label UNKNOWN as UNCERTAIN.
+  Window aggregation default = min-over-time; the live run uses ``median``.
 
-Supported joint policy:
-  REAL + MATCH           → ACCEPT (direct; no Challenge 1)
-  UNCERTAIN + MATCH      → Challenge 1
-  SPOOF                  → DENY
-  UNKNOWN identity       → DENY (confident rejection under binary threshold)
-  UNAVAILABLE identity   → DENY / fail closed
-  INVALID/ERROR PAD      → RETRY then fail closed
+Joint policy, before Challenge 1:
+  REAL + MATCH           -> ACCEPT (direct; no Challenge 1)
+  REAL + UNCERTAIN       -> Challenge 1
+  UNCERTAIN + MATCH      -> Challenge 1
+  UNCERTAIN + UNCERTAIN  -> Challenge 1
+  SPOOF                  -> DENY
+  UNKNOWN identity       -> DENY (confident rejection)
+  UNAVAILABLE identity   -> DENY / fail closed
+  INVALID/ERROR PAD      -> RETRY then fail closed
 
-Not yet implementable (no identity UNCERTAIN state):
-  REAL + identity UNCERTAIN → Challenge 1
-  both UNCERTAIN           → Challenge 1
-
-Post-Challenge 1: gesture never ACCEPT; require fresh PAD REAL + MATCH.
-If still UNCERTAIN after C1 → Challenge 2 unavailable (fail closed).
-Face-stage ACCEPT here is research-only while Challenge 2 is unimplemented.
+Legacy/fixed post-Challenge 1 (fresh window; gesture passed; not SPOOF; identity not
+UNKNOWN/UNAVAILABLE):
+  REAL + MATCH           -> ACCEPT
+  UNCERTAIN + MATCH      -> ACCEPT (fusion)
+  REAL + UNCERTAIN       -> ACCEPT (fusion, identity uncertain)
+  UNCERTAIN + UNCERTAIN  -> ACCEPT (fusion, identity uncertain)
+  Same-person is enforced afterwards by ``enforce_same_identity_after_c1``.
+For random/random_voice, apply_random_cascade_route removes fusion ACCEPT:
+random denies remaining uncertainty; random_voice runs C2. All post-C1 routes
+bind the same expected enrolled identity. C2 is research-only and uncalibrated.
 """
 
 from __future__ import annotations
@@ -41,7 +47,7 @@ from typing import Any
 from facenet_identity import MATCH_THRESHOLD, MATCH_THRESHOLD_STATUS
 from research_e2e_pad import (
     FROZEN_PAD_MIN_VALID,
-    FROZEN_PAD_REAL_MIN,
+    AUTH_PAD_REAL_MIN,
     FROZEN_PAD_SPOOF_MIN,
     FROZEN_PAD_WINDOW_S,
 )
@@ -57,6 +63,8 @@ class E2EPhase(str, enum.Enum):
     # extreme_yaw_for_embed) — FACE CAMERA then fresh PAD window (not ACCEPT).
     RECENTERING_UNSUPPORTED_POSE = "RECENTERING_UNSUPPORTED_POSE"
     COLLECTING_POST_C1_PAD = "COLLECTING_POST_C1_PAD"
+    AWAITING_CHALLENGE2 = "AWAITING_CHALLENGE2"
+    CHALLENGE2_RUNNING = "CHALLENGE2_RUNNING"
     CHALLENGE2_BLOCKED = "CHALLENGE2_BLOCKED"
     ACCEPT = "ACCEPT"
     DENY = "DENY"
@@ -96,16 +104,18 @@ class E2EDecision(str, enum.Enum):
     DENY = "DENY"
     RETRY = "RETRY"
     CHALLENGE1_REQUIRED = "CHALLENGE1_REQUIRED"
+    CHALLENGE2_REQUIRED = "CHALLENGE2_REQUIRED"
     CHALLENGE2_UNAVAILABLE = "CHALLENGE2_UNAVAILABLE"
 
 
 class IdentityState(str, enum.Enum):
-    """Binary FaceNet outcome — no calibrated UNCERTAIN."""
+    """FaceNet window outcome. UNCERTAIN = 7.0 <= d < 9.0 (not calibrated)."""
 
     MATCH = "MATCH"
+    UNCERTAIN = "UNCERTAIN"
     UNKNOWN = "UNKNOWN"
     UNAVAILABLE = "UNAVAILABLE"
-    # Placeholder for future evidence-based gray zone (not activated).
+    # Legacy placeholder kept for compatibility (never produced).
     UNCERTAIN_NOT_AVAILABLE = "UNCERTAIN_NOT_AVAILABLE"
 
 
@@ -113,10 +123,10 @@ STAGE_STATUS = {
     "scrfd": "IMPLEMENTED",
     "fasnet_frozen_pad": "IMPLEMENTED",
     "facenet_binary_match": "IMPLEMENTED",
-    "facenet_uncertain_zone": "NOT_AVAILABLE_NO_CALIBRATION",
+    "facenet_uncertain_zone": "OPERATING_POINT_7.0_9.0_NOT_CALIBRATED",
     "challenge1_on_joint_uncertain": "IMPLEMENTED",
     "challenge1_on_real_match": "DISABLED_BY_THESIS",
-    "challenge2_voice": "NOT_IMPLEMENTED",
+    "challenge2_voice": "IMPLEMENTED_OPERATING_POINT_NOT_CALIBRATED",
     "default_live_auth": "UNCHANGED",
 }
 
@@ -125,13 +135,16 @@ KNOWN_LIMITATION = (
     "landmark-based head-motion checks. Integration does not eliminate this."
 )
 
+# Identity gray zone operating point (chosen, not calibrated).
+IDENTITY_CONFIDENT_MATCH_L2 = 7.0  # Seif 11-18: 6.0 -> 7.0 (64/83 genuine below 7)
+IDENTITY_CONFIDENT_MATCH_STATUS = "OPERATING_POINT_NOT_CALIBRATED"
+
 FACENET_UNCERTAIN_GAP = (
-    "FaceNet exposes only MATCH_THRESHOLD=9.0 (UNVALIDATED_FRIEND_THRESHOLD). "
-    "GENUINE/IMPOSTOR distance logs may exist under data/identity_calibration/, "
-    "but a defensible MATCH/UNCERTAIN/UNKNOWN gray zone is still not activated "
-    "(more impostors needed). UNKNOWN (distance >= 9.0) is a confident "
-    "rejection under the binary rule — not identity UNCERTAIN. Joint cases "
-    "that require identity UNCERTAIN remain unimplemented."
+    "FaceNet identity zones are an OPERATING POINT chosen by the owner, NOT "
+    "calibrated: decision distance d < 7.0 = MATCH, 7.0 <= d < 9.0 = UNCERTAIN, "
+    "d >= 9.0 = UNKNOWN (MATCH_THRESHOLD=9.0, UNVALIDATED_FRIEND_THRESHOLD). "
+    "There is no impostor data supporting the 7.0 boundary; the UNCERTAIN "
+    "zone only exists so Challenge 1 has work to do."
 )
 
 # Default = historical min-over-time. ``median`` is opt-in research only.
@@ -159,6 +172,7 @@ class IdentityWindowSummary:
     state: IdentityState
     threshold: float = MATCH_THRESHOLD
     threshold_status: str = MATCH_THRESHOLD_STATUS
+    confident_threshold: float = IDENTITY_CONFIDENT_MATCH_L2
     # True when min would MATCH but median would not — intermittent collision.
     min_median_disagreement: bool = False
     # Distance that drove MATCH/UNKNOWN under the active aggregation policy.
@@ -197,11 +211,16 @@ def summarize_identity(
     *,
     threshold: float = MATCH_THRESHOLD,
     agg_policy: str = IDENTITY_AGG_MIN,
+    confident_threshold: float = IDENTITY_CONFIDENT_MATCH_L2,
 ) -> IdentityWindowSummary:
     """Aggregate FaceNet L2s for a PAD window.
 
     Default ``agg_policy='min'``: MATCH iff min(L2) < threshold (legacy).
     Experimental ``agg_policy='median'``: MATCH iff median(L2) < threshold.
+    Zones on the decision distance d: d < confident_threshold (7.0) MATCH;
+    confident <= d < threshold (9.0) UNCERTAIN; d >= 9.0 UNKNOWN.
+    ``recognized`` stays "d < threshold" (True for MATCH and UNCERTAIN), so
+    callers must check ``state`` before treating it as a confident match.
     Threshold stays MATCH_THRESHOLD (9.0, UNVALIDATED). Per-frame gallery
     nearest-neighbor matching is unchanged; only the window reduce changes.
     """
@@ -240,6 +259,13 @@ def summarize_identity(
         decision_id = best_id_min
 
     matched = bool(decision_d < threshold)
+    conf = min(float(confident_threshold), float(threshold))
+    if decision_d < conf:
+        id_state = IdentityState.MATCH
+    elif matched:
+        id_state = IdentityState.UNCERTAIN
+    else:
+        id_state = IdentityState.UNKNOWN
     min_would_match = bool(best_d_f < threshold)
     disagree = bool(min_would_match and med >= threshold)
     return IdentityWindowSummary(
@@ -250,8 +276,9 @@ def summarize_identity(
         n_below_threshold=n_below,
         recognized=matched,
         best_identity=decision_id,
-        state=IdentityState.MATCH if matched else IdentityState.UNKNOWN,
+        state=id_state,
         threshold=threshold,
+        confident_threshold=conf,
         min_median_disagreement=disagree,
         decision_distance=decision_d,
         agg_policy=policy,
@@ -302,7 +329,7 @@ def route_after_pad_window(
     pose_recenter_count: int = 0,
     max_pose_recenters: int = DEFAULT_MAX_POSE_RECENTERS,
 ) -> E2ERoute:
-    """Map frozen PAD + binary identity to the next integrated action."""
+    """Map frozen PAD + identity (MATCH/UNCERTAIN/UNKNOWN) to the next action."""
     st = (pad_state or "").upper()
     id_st = identity.state
     jl = joint_label(st, identity)
@@ -375,7 +402,7 @@ def route_after_pad_window(
             "fail_closed_no_facenet",
         )
 
-    # Binary FaceNet: distance >= 9.0 is confident UNKNOWN — not UNCERTAIN.
+    # distance >= 9.0 is confident UNKNOWN - not UNCERTAIN.
     if id_st == IdentityState.UNKNOWN:
         return _route(
             E2EDecision.DENY,
@@ -384,19 +411,30 @@ def route_after_pad_window(
             "fail_closed_unknown_identity",
         )
 
-    # From here: identity is MATCH
+    # From here: identity is MATCH or UNCERTAIN (7.0 <= d < 9.0).
+    id_uncertain = id_st == IdentityState.UNCERTAIN
+
     if st == "UNCERTAIN":
         if post_challenge1:
+            # Fusion: the pre-C1 window was uncertain (that triggered C1), the
+            # gesture passed, and the post-C1 window is not SPOOF and identity
+            # is not UNKNOWN. Same-person is enforced afterwards by
+            # ``enforce_same_identity_after_c1``. No score floor (to be decided
+            # from attack data).
             return _route(
-                E2EDecision.CHALLENGE2_UNAVAILABLE,
-                E2EPhase.CHALLENGE2_BLOCKED,
-                "challenge_2_not_implemented_after_c1_still_uncertain",
-                "fail_closed_challenge2_unavailable",
+                E2EDecision.ACCEPT,
+                E2EPhase.ACCEPT,
+                REASON_POST_C1_FUSION_ACCEPT_ID_UNCERTAIN
+                if id_uncertain
+                else REASON_POST_C1_FUSION_ACCEPT,
+                "accept_face_stage_research_only",
             )
         return _route(
             E2EDecision.CHALLENGE1_REQUIRED,
             E2EPhase.AWAITING_CHALLENGE1,
-            "joint_uncertain_pad_uncertain_identity_match",
+            "joint_uncertain_pad_uncertain_identity_uncertain"
+            if id_uncertain
+            else "joint_uncertain_pad_uncertain_identity_match",
             "run_challenge1",
         )
 
@@ -405,10 +443,19 @@ def route_after_pad_window(
             return _route(
                 E2EDecision.ACCEPT,
                 E2EPhase.ACCEPT,
-                "post_c1_pad_real_and_match",
+                REASON_POST_C1_REAL_ID_UNCERTAIN
+                if id_uncertain
+                else "post_c1_pad_real_and_match",
                 "accept_face_stage_research_only",
             )
-        # Thesis: confident REAL + MATCH → ACCEPT directly (no Challenge 1).
+        if id_uncertain:
+            return _route(
+                E2EDecision.CHALLENGE1_REQUIRED,
+                E2EPhase.AWAITING_CHALLENGE1,
+                "joint_uncertain_pad_real_identity_uncertain",
+                "run_challenge1",
+            )
+        # Thesis: confident REAL + MATCH -> ACCEPT directly (no Challenge 1).
         return _route(
             E2EDecision.ACCEPT,
             E2EPhase.ACCEPT,
@@ -424,8 +471,81 @@ def route_after_pad_window(
     )
 
 
+REASON_POST_C1_FUSION_ACCEPT = "post_c1_fusion_gesture_ok_not_spoof_match"
+REASON_POST_C1_REAL_ID_UNCERTAIN = "post_c1_fusion_gesture_ok_real_identity_uncertain"
+REASON_POST_C1_FUSION_ACCEPT_ID_UNCERTAIN = (
+    "post_c1_fusion_gesture_ok_not_spoof_identity_uncertain"
+)
 REASON_PASSIVE_PAD_UNCERTAIN = "passive_pad_uncertain"
+REASON_PASSIVE_IDENTITY_UNCERTAIN = "passive_identity_uncertain"
+REASON_PASSIVE_JOINT_UNCERTAIN = "passive_joint_uncertain"
 REASON_PASSIVE_NO_FACE = "no_face"
+
+
+def apply_random_cascade_route(route: E2ERoute, *, mode: str,
+                               identity: IdentityWindowSummary,
+                               expected_identity: str | None,
+                               post_challenge1: bool) -> E2ERoute:
+    """S2/S3 only: no fusion ACCEPT after C1; fixed/legacy stay unchanged."""
+    if mode not in ('random', 'random_voice') or not post_challenge1:
+        return route
+    route = enforce_same_identity_after_c1(route, identity=identity,
+                                          expected_identity=expected_identity,
+                                          post_challenge1=True)
+    if route.decision != E2EDecision.ACCEPT:
+        return route
+    uncertain = route.pad_state == 'UNCERTAIN' or identity.state == IdentityState.UNCERTAIN
+    if not uncertain:
+        return route
+    voice = mode == 'random_voice'
+    return E2ERoute(decision=E2EDecision.CHALLENGE2_REQUIRED if voice else E2EDecision.DENY,
+                    phase=E2EPhase.AWAITING_CHALLENGE2 if voice else E2EPhase.DENY,
+                    reason='post_c1_still_uncertain', pad_state=route.pad_state,
+                    identity_state=route.identity_state, identity_recognized=route.identity_recognized,
+                    next_action='run_challenge2_voice' if voice else 'fail_closed_post_c1_uncertain',
+                    joint_summary=route.joint_summary)
+
+
+def route_after_challenge2(*, passed: bool, fail_reason: str = '', unavailable: bool = False) -> E2ERoute:
+    """C2 is one attempt; unavailable is a fail-closed terminal denial."""
+    decision = (E2EDecision.CHALLENGE2_UNAVAILABLE if unavailable else
+                E2EDecision.ACCEPT if passed else E2EDecision.DENY)
+    return E2ERoute(decision=decision,
+                    phase=E2EPhase.CHALLENGE2_BLOCKED if unavailable else E2EPhase.ACCEPT if passed else E2EPhase.DENY,
+                    reason='challenge2_passed' if passed and not unavailable else fail_reason or 'challenge2_failed',
+                    pad_state='NOT_SPOOF', identity_state='SAME_EXPECTED_USER',
+                    identity_recognized=passed and not unavailable,
+                    next_action='accept' if passed and not unavailable else 'fail_closed_challenge2',
+                    joint_summary='C2=PASS' if passed and not unavailable else 'C2=FAIL')
+
+
+def apply_always_challenge1_route(
+    route: E2ERoute,
+    *,
+    post_challenge1: bool,
+) -> E2ERoute:
+    """Research condition 2/3: run Challenge 1 even when pre-C1 evidence is confident.
+
+    Wrapper outside ``route_after_pad_window`` — frozen routing untouched.
+    Only upgrades direct ACCEPT (REAL + MATCH) to CHALLENGE1_REQUIRED pre-C1.
+    """
+    if post_challenge1:
+        return route
+    if route.decision != E2EDecision.ACCEPT:
+        return route
+    if route.reason != "joint_confident_real_and_match":
+        return route
+    jl = route.joint_summary or "PAD=REAL/MATCH"
+    return E2ERoute(
+        decision=E2EDecision.CHALLENGE1_REQUIRED,
+        phase=E2EPhase.AWAITING_CHALLENGE1,
+        reason="always_c1_joint_confident_real_and_match",
+        pad_state=route.pad_state,
+        identity_state=route.identity_state,
+        identity_recognized=route.identity_recognized,
+        next_action="run_challenge1",
+        joint_summary=jl,
+    )
 
 
 def apply_passive_mode_route(route: E2ERoute) -> E2ERoute:
@@ -452,6 +572,12 @@ def apply_passive_mode_route(route: E2ERoute) -> E2ERoute:
         )
 
     if route.decision == E2EDecision.CHALLENGE1_REQUIRED:
+        pad_u = (route.pad_state or "").upper() == "UNCERTAIN"
+        id_u = route.identity_state == IdentityState.UNCERTAIN.value
+        if pad_u and id_u:
+            return _to_deny(REASON_PASSIVE_JOINT_UNCERTAIN)
+        if id_u:
+            return _to_deny(REASON_PASSIVE_IDENTITY_UNCERTAIN)
         return _to_deny(REASON_PASSIVE_PAD_UNCERTAIN)
     if route.decision == E2EDecision.CHALLENGE2_UNAVAILABLE:
         return _to_deny(route.reason or "passive_challenge2_blocked")
@@ -539,7 +665,7 @@ def frozen_pad_banner(*, identity_agg_policy: str = IDENTITY_AGG_MIN) -> dict[st
     return {
         "window_s": FROZEN_PAD_WINDOW_S,
         "method": "median_real",
-        "real_min": FROZEN_PAD_REAL_MIN,
+        "real_min": AUTH_PAD_REAL_MIN,
         "spoof_min": FROZEN_PAD_SPOOF_MIN,
         "min_valid": FROZEN_PAD_MIN_VALID,
         "match_threshold": MATCH_THRESHOLD,
@@ -553,5 +679,7 @@ def frozen_pad_banner(*, identity_agg_policy: str = IDENTITY_AGG_MIN) -> dict[st
         "known_limitation": KNOWN_LIMITATION,
         "facenet_uncertain_gap": FACENET_UNCERTAIN_GAP,
         "production_activation": False,
-        "challenge1_policy": "only_on_joint_uncertainty_pad_uncertain_plus_match",
+        "challenge1_policy": "on_pad_uncertain_or_identity_uncertain",
+        "identity_confident_match_l2": IDENTITY_CONFIDENT_MATCH_L2,
+        "identity_confident_match_status": IDENTITY_CONFIDENT_MATCH_STATUS,
     }

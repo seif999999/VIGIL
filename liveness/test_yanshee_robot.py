@@ -341,7 +341,7 @@ class RobotTtsSequencingTests(unittest.TestCase):
 class RobotVoiceMappingTests(unittest.TestCase):
     def test_name_conversion(self) -> None:
         self.assertEqual(speech_display_name("user_1"), "user one")
-        self.assertEqual(enroll_success_phrase("user_3"), "You are registered. Welcome, user three.")
+        self.assertEqual(enroll_success_phrase("user_3"), "You are registered. Welcome.")
 
     def test_deny_phrase_minimal_vs_full(self) -> None:
         self.assertEqual(

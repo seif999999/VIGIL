@@ -33,11 +33,11 @@ from challenge1_session import (
     Challenge1Session,
 )
 from challenge1_tts import speak_instruction
-from research_e2e_perf import LatestFrameReader, read_fresh_frame
+from research_e2e_perf import LatestFrameReader, read_fresh_frame, unpack_camera_read
 from fasnet_decision_policy import evaluate_fasnet_policy
 
 # Research-mode defaults (physical testing — not production).
-RESEARCH_C1_N_STEPS = 2  # default for the Webots demo; --c1-steps 1 still works
+RESEARCH_C1_N_STEPS = 1  # default: one-step challenge; --c1-steps 2 still works
 RESEARCH_C1_MAX_STEPS = 2
 RESEARCH_C1_STEP_TIMEOUT_MS = 18000.0
 RESEARCH_C1_BASELINE_MS = 700.0
@@ -54,6 +54,32 @@ RESEARCH_C1_DIRECTIONS: tuple[HeadDirection, ...] = (
     HeadDirection.LOOK_LEFT,
     HeadDirection.LOOK_RIGHT,
 )
+
+
+@dataclass
+class ResearchChallenge1Run:
+    """C1 interactive run with attempt session binding (research E2E)."""
+
+    binding_session_id: str
+    result: Challenge1Result
+    step_results: list[dict[str, object]]
+    wall_ms: float
+
+    @property
+    def succeeded_gesture(self) -> bool:
+        return bool(self.result.succeeded_gesture)
+
+    @property
+    def fail_reason(self):
+        return self.result.fail_reason
+
+    @property
+    def outcome(self):
+        return self.result.outcome
+
+    @property
+    def instructions(self) -> tuple[HeadDirection, ...]:
+        return self.result.instructions
 
 
 @dataclass(frozen=True)
@@ -92,6 +118,7 @@ def research_challenge1_config(
         ),
         baseline_ms=t.baseline_ms,
         start_timer_on_instruct=False,  # arm move timer only after TTS
+        reeval_identity_decisive=False,  # no identity judgement on turned head
     )
 
 
@@ -124,6 +151,21 @@ def sample_single_instruction(
 ) -> tuple[HeadDirection, ...]:
     """Exactly one LEFT/RIGHT instruction (1-step research mode)."""
     return sample_instruction_sequence_research(1, rng=rng)
+
+
+def fixed_instruction_sequence_research(
+    n_steps: int = RESEARCH_C1_N_STEPS,
+) -> tuple[HeadDirection, ...]:
+    """Deterministic LEFT/RIGHT sequence for the FIXED research condition.
+
+    1 step -> LOOK_LEFT; 2 steps -> LOOK_LEFT then LOOK_RIGHT (order fixed).
+    """
+    n = int(n_steps)
+    if n < 1 or n > RESEARCH_C1_MAX_STEPS:
+        raise ValueError(f"n_steps must be 1..{RESEARCH_C1_MAX_STEPS} (got {n_steps})")
+    if n == 1:
+        return (HeadDirection.LOOK_LEFT,)
+    return (HeadDirection.LOOK_LEFT, HeadDirection.LOOK_RIGHT)
 
 
 def draw_research_challenge1_hud(
@@ -195,7 +237,11 @@ def run_research_challenge1_interactive(
     | None = None,
     clock: Callable[[], float] = time.perf_counter,
     stop_event: Any | None = None,
-) -> Challenge1Result:
+    continuity_probe: Any | None = None,
+    instructions: tuple[HeadDirection, ...] | None = None,
+    binding_session_id: str = "",
+    on_step_done: Callable[[dict[str, object]], None] | None = None,
+) -> ResearchChallenge1Run:
     """
     1- or 2-step ordered Challenge 1 for research E2E.
 
@@ -205,9 +251,19 @@ def run_research_challenge1_interactive(
     WAIT_MOVE. Gesture alone never ACCEPT — parent E2E tool still requires
     fresh frozen PAD + FaceNet after return.
     """
+    t_wall0 = clock()
     timing = timing or ResearchChallenge1Timing()
     config = research_challenge1_config(timing)
-    instructions = sample_instruction_sequence_research(n_steps, rng=rng)
+    step_results: list[dict[str, object]] = []
+    step_started: dict[int, float] = {}
+    last_step_i = -1
+    if instructions is None:
+        instructions = sample_instruction_sequence_research(n_steps, rng=rng)
+    else:
+        if len(instructions) != int(n_steps):
+            raise ValueError(
+                f"instructions length {len(instructions)} != n_steps {n_steps}"
+            )
     assert len(instructions) == int(n_steps)
     session = Challenge1Session(
         instructions,
@@ -267,12 +323,40 @@ def run_research_challenge1_interactive(
         f"move_timeout_ms={timing.step_timeout_ms:.0f} "
         f"step_pause_s={timing.step_pause_s:.1f} "
         f"recenter_between={timing.recenter_between_steps} "
-        f"max_wall_s≈{timing.max_wall_s(len(instructions)):.1f} "
+        f"max_wall_s~{timing.max_wall_s(len(instructions)):.1f} "
         f"blocking_tts={speak}"
     )
 
     last_cam_seq = 0
-    reader = cap if isinstance(cap, LatestFrameReader) else None
+    # --webots-preview wraps the reader in PreviewTap: read fresh frames from
+    # the underlying LatestFrameReader and still feed the preview.
+    base_cap = cap.unwrap() if hasattr(cap, "unwrap") else cap
+    reader = base_cap if isinstance(base_cap, LatestFrameReader) else None
+    preview_offer = getattr(cap, "offer", None) if base_cap is not cap else None
+
+    def _record_step(
+        step_index: int,
+        *,
+        instruction: HeadDirection,
+        outcome: str,
+        fail_reason: str,
+    ) -> None:
+        started = step_started.get(step_index, t_wall0)
+        rec = {
+            "step_index": int(step_index),
+            "instruction": instruction.value,
+            "outcome": outcome,
+            "fail_reason": fail_reason,
+            "duration_ms": round((clock() - started) * 1000.0, 1),
+            "binding_session_id": binding_session_id,
+        }
+        step_results.append(rec)
+        if on_step_done is not None:
+            try:
+                on_step_done(rec)
+            except Exception:  # noqa: BLE001
+                pass
+
     while not session.done:
         if interrupt_check and interrupt_check():
             session.cancel()
@@ -293,8 +377,10 @@ def run_research_challenge1_interactive(
                     )
                 continue
             last_cam_seq = cam_seq
+            if preview_offer is not None:
+                preview_offer(frame)
         else:
-            ok, frame = cap.read()
+            ok, frame, _seq = unpack_camera_read(cap.read())
         if not ok or frame is None:
             session.observe_detection(
                 face_count=0,
@@ -326,6 +412,11 @@ def run_research_challenge1_interactive(
                 pose = pose_from_landmarks(np.asarray(lm, dtype=np.float64))
                 if pose is not None:
                     yaw_now = float(pose.yaw)
+        if continuity_probe is not None:
+            # Log-only identity-continuity diagnostics (before HUD draws on frame).
+            continuity_probe.observe(
+                frame, det, phase=session.phase.value, yaw=yaw_now
+            )
 
         if _inter_step_active() and session.phase == Challenge1Phase.PASSED_STEP:
             if inter_step_mode == "recenter":
@@ -377,6 +468,7 @@ def run_research_challenge1_interactive(
         if phase == Challenge1Phase.INSTRUCT and spoken_for_step != session.hud().current_index:
             spoken_for_step = session.hud().current_index
             instr = session.instructions[session.hud().current_index]
+            step_started[spoken_for_step] = clock()
             listen_mode = True
             if on_prompt is not None:
                 try:
@@ -426,6 +518,16 @@ def run_research_challenge1_interactive(
             continue
 
         if phase == Challenge1Phase.PASSED_STEP:
+            done_i = session._step_i
+            if done_i < len(instructions) and not any(
+                r.get("step_index") == done_i for r in step_results
+            ):
+                _record_step(
+                    done_i,
+                    instruction=instructions[done_i],
+                    outcome="pass",
+                    fail_reason="NONE",
+                )
             if _needs_inter_step_after_pass():
                 if not _inter_step_active():
                     _begin_inter_step()
@@ -475,10 +577,35 @@ def run_research_challenge1_interactive(
             debug = not debug
 
     result = session.result()
+    if result.succeeded_gesture:
+        for i, instr in enumerate(instructions):
+            if not any(r.get("step_index") == i for r in step_results):
+                _record_step(
+                    i,
+                    instruction=instr,
+                    outcome="pass",
+                    fail_reason="NONE",
+                )
+    elif not step_results and instructions:
+        _record_step(
+            0,
+            instruction=instructions[0],
+            outcome="fail",
+            fail_reason=result.fail_reason.value,
+        )
+    wall_ms = (clock() - t_wall0) * 1000.0
+    if continuity_probe is not None:
+        print(f"[RESEARCH-C1] {continuity_probe.summary()}")
     print(
-        f"[RESEARCH-C1] done gesture_ok={result.succeeded_gesture} "
+        f"[RESEARCH-C1] binding_session={binding_session_id or '-'} "
+        f"done gesture_ok={result.succeeded_gesture} "
         f"fail={result.fail_reason.value} "
         f"decision={result.outcome.decision.value if result.outcome else None} "
         f"reason={result.outcome.reason if result.outcome else None}"
     )
-    return result
+    return ResearchChallenge1Run(
+        binding_session_id=binding_session_id,
+        result=result,
+        step_results=step_results,
+        wall_ms=wall_ms,
+    )

@@ -22,6 +22,10 @@ class ModeLabelTests(unittest.TestCase):
     def test_challenge_is_active(self) -> None:
         self.assertEqual(hud_mode_display_label("challenge"), "ACTIVE")
 
+    def test_fixed_and_random_labels(self) -> None:
+        self.assertEqual(hud_mode_display_label("fixed"), "FIXED C1")
+        self.assertEqual(hud_mode_display_label("random"), "RANDOM C1")
+
 
 class RealKnownLabelTests(unittest.TestCase):
     def test_real_person_matrix(self) -> None:
