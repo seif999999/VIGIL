@@ -1,8 +1,7 @@
 """Research E2E joint auth routing (LOCAL TEST only).
 
-NON-NEGOTIABLE thesis rule:
-  Challenge 1 triggers ONLY when the combined assessment is UNCERTAIN —
-  never when FasNet is confidently REAL and FaceNet is a confident MATCH.
+S2/S3 require Challenge 1 before an otherwise acceptable decision.
+The base joint route is shared with passive, fixed, and legacy modes.
 
 PAD (FasNet): frozen 5s median REAL-class mass, auth REAL >= 0.99 (all modes;
   enrollment per-frame check stays 0.95) / SPOOF @ 0.85 / min_valid=5
@@ -33,7 +32,7 @@ UNKNOWN/UNAVAILABLE):
   REAL + UNCERTAIN       -> ACCEPT (fusion, identity uncertain)
   UNCERTAIN + UNCERTAIN  -> ACCEPT (fusion, identity uncertain)
   Same-person is enforced afterwards by ``enforce_same_identity_after_c1``.
-For random/random_voice, apply_random_cascade_route removes fusion ACCEPT:
+For random/random_voice, apply_random_cascade_route requires C1 before ACCEPT:
 random denies remaining uncertainty; random_voice runs C2. All post-C1 routes
 bind the same expected enrolled identity. C2 is research-only and uncalibrated.
 """
@@ -482,12 +481,19 @@ REASON_PASSIVE_JOINT_UNCERTAIN = "passive_joint_uncertain"
 REASON_PASSIVE_NO_FACE = "no_face"
 
 
+REASON_CASCADE_C1_REQUIRED = "cascade_c1_required_passive_cannot_accept"
+
+
 def apply_random_cascade_route(route: E2ERoute, *, mode: str,
                                identity: IdentityWindowSummary,
                                expected_identity: str | None,
                                post_challenge1: bool) -> E2ERoute:
-    """S2/S3 only: no fusion ACCEPT after C1; fixed/legacy stay unchanged."""
-    if mode not in ('random', 'random_voice') or not post_challenge1:
+    """Require C1 in S2/S3 and resolve residual uncertainty after it."""
+    if mode not in ('random', 'random_voice'):
+        return route
+    if not post_challenge1:
+        if route.decision == E2EDecision.ACCEPT:
+            return _require_challenge1(route, reason=REASON_CASCADE_C1_REQUIRED)
         return route
     route = enforce_same_identity_after_c1(route, identity=identity,
                                           expected_identity=expected_identity,
@@ -524,7 +530,7 @@ def apply_always_challenge1_route(
     *,
     post_challenge1: bool,
 ) -> E2ERoute:
-    """Research condition 2/3: run Challenge 1 even when pre-C1 evidence is confident.
+    """Fixed condition: run Challenge 1 even when pre-C1 evidence is confident.
 
     Wrapper outside ``route_after_pad_window`` — frozen routing untouched.
     Only upgrades direct ACCEPT (REAL + MATCH) to CHALLENGE1_REQUIRED pre-C1.
@@ -535,11 +541,15 @@ def apply_always_challenge1_route(
         return route
     if route.reason != "joint_confident_real_and_match":
         return route
+    return _require_challenge1(route, reason="always_c1_joint_confident_real_and_match")
+
+
+def _require_challenge1(route: E2ERoute, *, reason: str) -> E2ERoute:
     jl = route.joint_summary or "PAD=REAL/MATCH"
     return E2ERoute(
         decision=E2EDecision.CHALLENGE1_REQUIRED,
         phase=E2EPhase.AWAITING_CHALLENGE1,
-        reason="always_c1_joint_confident_real_and_match",
+        reason=reason,
         pad_state=route.pad_state,
         identity_state=route.identity_state,
         identity_recognized=route.identity_recognized,

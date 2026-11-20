@@ -22,7 +22,7 @@ from live_enrollment import save_live_identity_embeddings
 from live_research_e2e_auth import (AttemptState, _apply_pad_route, _finish_c2_attempt,
                                     _init_attempt_session, parse_research_auth_mode,
                                     _plan_c1_instructions_for_attempt)
-from research_e2e_decision import (E2EDecision, E2EPhase, apply_always_challenge1_route,
+from research_e2e_decision import (REASON_CASCADE_C1_REQUIRED, E2EDecision, E2EPhase, apply_always_challenge1_route,
                                   apply_passive_mode_route, apply_random_cascade_route,
                                   route_after_pad_window, route_after_challenge1,
                                   route_after_challenge2, summarize_identity)
@@ -51,9 +51,38 @@ class CascadeTests(unittest.TestCase):
                                                                expected_identity=None, post_challenge1=False)
                         reject = pad == 'SPOOF' or l2 >= 9
                         confident = pad == 'REAL' and l2 < 7
-                        expected = ('DENY' if reject else 'ACCEPT' if confident and mode != 'fixed'
+                        expected = ('DENY' if reject else 'ACCEPT' if confident and mode == 'passive'
                                     else 'DENY' if mode == 'passive' else 'CHALLENGE1_REQUIRED')
                         self.assertEqual(route.decision.value, expected)
+                        if confident and mode in ('random', 'random_voice'):
+                            self.assertEqual(route.reason, REASON_CASCADE_C1_REQUIRED)
+            # The live PAD window represents NO_FACE as INVALID.
+            identity = summarize_identity([])
+            for retry_count in (0, 2):
+                route = route_after_pad_window(pad_state='INVALID', identity=identity,
+                                               invalid_retry_count=retry_count)
+                if mode == 'passive':
+                    self.assertEqual(apply_passive_mode_route(route).reason,
+                                     'no_face' if retry_count == 0 else 'pad_invalid_retries_exhausted')
+                elif mode == 'fixed':
+                    self.assertIs(apply_always_challenge1_route(route, post_challenge1=False), route)
+                else:
+                    self.assertIs(apply_random_cascade_route(
+                        route, mode=mode, identity=identity, expected_identity=None,
+                        post_challenge1=False), route)
+                self.assertEqual(route.decision.value, 'RETRY' if retry_count == 0 else 'DENY')
+
+    def test_cascades_never_accept_before_c1(self):
+        for mode in ('random', 'random_voice'):
+            for pad in ('REAL', 'UNCERTAIN', 'SPOOF', 'INVALID', 'ERROR'):
+                for distances in ([], [(6, 'seif')], [(8, 'seif')], [(9, 'seif')]):
+                    with self.subTest(mode=mode, pad=pad, distances=distances):
+                        identity = summarize_identity(distances)
+                        route = route_after_pad_window(pad_state=pad, identity=identity)
+                        route = apply_random_cascade_route(
+                            route, mode=mode, identity=identity, expected_identity=None,
+                            post_challenge1=False)
+                        self.assertNotEqual(route.decision, E2EDecision.ACCEPT)
 
     def test_post_c1_matrix_and_fixed_fusion_preserved(self):
         for mode in ('random', 'random_voice', 'fixed'):
@@ -87,7 +116,8 @@ class CascadeTests(unittest.TestCase):
 
     def test_actual_runner_cascade_and_trigger_reasons(self):
         for mode, post, l2, pad, expected in (
-                ('random', False, 6, 'REAL', 'ACCEPT'),
+                ('random', False, 6, 'REAL', 'CHALLENGE1_REQUIRED'),
+                ('random_voice', False, 6, 'REAL', 'CHALLENGE1_REQUIRED'),
                 ('random_voice', False, 6, 'UNCERTAIN', 'CHALLENGE1_REQUIRED'),
                 ('random', True, 8, 'REAL', 'DENY'),
                 ('random_voice', True, 8, 'REAL', 'CHALLENGE2_REQUIRED'),
@@ -102,7 +132,19 @@ class CascadeTests(unittest.TestCase):
                 if expected == 'CHALLENGE2_REQUIRED':
                     self.assertEqual(attempt.c2_trigger_reasons, ['identity_uncertain'])
                 if expected == 'CHALLENGE1_REQUIRED':
-                    self.assertEqual(attempt.c1_trigger_reasons, ['pad_uncertain'])
+                    reason = REASON_CASCADE_C1_REQUIRED if pad == 'REAL' else 'pad_uncertain'
+                    self.assertEqual(attempt.c1_trigger_reasons, [reason])
+                    if pad == 'REAL':
+                        row = build_session_attempt_record(
+                            attempt, mode=mode, interaction_mode='generic',
+                            labels=SessionResearchLabels(), final_decision='DENY', reason='wrong_words')
+                        csv_record = record_from_attempt(attempt, mode=mode, c1_steps=1)
+                        self.assertEqual(json.loads(csv_record.c1_trigger_reasons), [reason])
+                        self.assertEqual(row['c1_trigger_reasons'], [reason])
+                        metrics = compute_condition_metrics([row, {'final_decision': 'ACCEPT'}])
+                        self.assertEqual(metrics['c1_trigger_counts'], {reason: 1})
+                        self.assertTrue(any(r['metric'] == 'c1_trigger_count' and r['subgroup'] == reason
+                                            for r in metrics_to_csv_rows(mode, metrics)))
 
     def test_mode_parser_and_random_plan_without_always_flag(self):
         for mode in ('random', 'random_voice'):

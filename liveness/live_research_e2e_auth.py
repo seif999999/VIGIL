@@ -61,6 +61,7 @@ from research_e2e_decision import (
     IDENTITY_AGG_MIN,
     KNOWN_LIMITATION,
     STAGE_STATUS,
+    REASON_CASCADE_C1_REQUIRED,
     E2EDecision,
     E2EPhase,
     IdentityState,
@@ -209,8 +210,8 @@ def parse_research_auth_mode(
     Supervisor comparison conditions (webcam):
       passive — passive only (no Challenge 1)
       fixed   — active routing + Challenge 1 every session, fixed LEFT[/RIGHT]
-      random  — uncertain-triggered C1; remaining uncertainty denies
-      random_voice — uncertain-triggered C1 then C2 if still uncertain
+      random  — C1 required before acceptance; remaining uncertainty denies
+      random_voice — C1 required before acceptance; C2 if still uncertain
       challenge / active — legacy uncertain-triggered Challenge 1
     """
     m = str(mode or "challenge").strip().lower()
@@ -1205,6 +1206,8 @@ def _apply_pad_route(
     elif route.decision == E2EDecision.CHALLENGE1_REQUIRED:
         attempt.c1_trigger_reasons = (["pad_uncertain"] if decision_state == "UNCERTAIN" else []) + (
             ["identity_uncertain"] if identity.state == IdentityState.UNCERTAIN else [])
+        if route.reason == REASON_CASCADE_C1_REQUIRED:
+            attempt.c1_trigger_reasons.append(route.reason)
         attempt.expected_identity = identity.best_identity
         attempt.pre_c1_pad_median = median_real
         attempt.distances_in_window.clear()
@@ -1300,8 +1303,7 @@ def run_session(
         )
     elif run_mode in ("random", "random_voice"):
         e2e_print(
-            f"[INFO] mode={run_mode}: confident pass skips challenges; "
-            "uncertain evidence triggers session-bound random C1"
+            f"[INFO] mode={run_mode}: session-bound random C1 is required before acceptance"
         )
     else:
         e2e_print(
@@ -2704,7 +2706,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="challenge",
         help=(
             "Research comparison: passive = no Challenge 1; fixed = Challenge 1 "
-            "every session, fixed LEFT[/RIGHT]; random = uncertain-triggered C1; "
+            "every session, fixed LEFT[/RIGHT]; random = C1 required before acceptance; "
             "random_voice = C1 then voice if still uncertain; challenge/active = legacy "
             "(Challenge 1 only when PAD/identity UNCERTAIN)"
         ),

@@ -205,6 +205,11 @@ def compute_condition_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     completion = _rate_entry(complete_n, all_n)
 
     reason_counts = Counter(str(r.get("reason") or "") for r in complete)
+    c1_trigger_counts = Counter()
+    for row in rows:
+        triggers = row.get("c1_trigger_reasons")
+        if isinstance(triggers, list):
+            c1_trigger_counts.update({reason for reason in triggers if isinstance(reason, str)})
 
     def _collect_ms(key: str) -> list[float]:
         vals: list[float] = []
@@ -271,6 +276,7 @@ def compute_condition_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "e2e_attack_accept_rate": e2e,
         "completion_rate": completion,
         "reason_counts": dict(reason_counts),
+        "c1_trigger_counts": dict(c1_trigger_counts),
         "c2": c2_metrics,
         "bona_fide_timing": {
             "total_ms_mean": _mean(total_ms_vals),
@@ -345,6 +351,10 @@ def print_condition_table(mode: str, metrics: dict[str, Any]) -> None:
     print(f"  retries mean: {_fmt_optional_float(bt['retries_mean'])}")
     print(f"  timeouts mean: {_fmt_optional_float(bt['timeouts_mean'])}")
     print(f"  timeout_session_rate: {_fmt_rate(bt['timeout_session_rate'])}")
+    if metrics["c1_trigger_counts"]:
+        print("C1 trigger counts (all sessions):")
+        for reason, count in sorted(metrics["c1_trigger_counts"].items()):
+            print(f"  {reason!r}: {count}")
     if metrics["reason_counts"]:
         print("reason counts (complete):")
         for reason, cnt in sorted(metrics["reason_counts"].items(), key=lambda x: (-x[1], x[0])):
@@ -426,6 +436,8 @@ def metrics_to_csv_rows(mode: str, metrics: dict[str, Any]) -> list[dict[str, st
     add("timeout_session_rate", None, entry=bt["timeout_session_rate"])
     for reason, cnt in sorted(metrics["reason_counts"].items()):
         add("reason_count", cnt, subgroup=reason)
+    for reason, count in sorted(metrics["c1_trigger_counts"].items()):
+        add("c1_trigger_count", count, subgroup=reason)
     return rows
 
 
