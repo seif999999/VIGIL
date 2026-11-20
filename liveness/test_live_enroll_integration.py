@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+from functools import partial
+
+import live_enrollment
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,7 +131,12 @@ class RunnerPathEnrollTests(unittest.TestCase):
         pipeline_enrollments = empty_enrollment_db()
         self.assertEqual(len(build_enrollment_index(pipeline_enrollments)["matrices"]), 0)
         interrupt = InterruptFlag()
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(live_enrollment, "append_enrollment_log",
+                         side_effect=partial(live_enrollment.append_enrollment_log,
+                                             path=Path(td) / "live_enroll_log.jsonl")),
+        ):
             live_path = Path(td) / "live.json"
             ok, msg = run_live_enroll_loop(
                 cap=cap,
@@ -139,10 +147,11 @@ class RunnerPathEnrollTests(unittest.TestCase):
                 identity="user_1",
                 live_path=live_path,
                 poll_key=lambda _ms: 0,
-                interrupt_check=lambda: interrupt.is_set,
+                interrupt_check=lambda: interrupt.is_set or n["i"] >= 40,
                 min_interval_s=0.0,
                 speak_fn=speak,
                 clock=clock,
+                turn_phases=False,
             )
             self.assertTrue(ok, msg)
             self.assertTrue(live_path.is_file())
@@ -221,7 +230,12 @@ class RunnerPathEnrollTests(unittest.TestCase):
             return True, np.full_like(frame, n["i"], dtype=np.uint8)
 
         cap.read.side_effect = read_side_effect
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(live_enrollment, "append_enrollment_log",
+                         side_effect=partial(live_enrollment.append_enrollment_log,
+                                             path=Path(td) / "live_enroll_log.jsonl")),
+        ):
             ok, _ = run_live_enroll_loop(
                 cap=cap,
                 window="t",
@@ -231,10 +245,11 @@ class RunnerPathEnrollTests(unittest.TestCase):
                 identity="user_1",
                 live_path=Path(td) / "live.json",
                 poll_key=lambda _ms: 0,
-                interrupt_check=lambda: False,
+                interrupt_check=lambda: n["i"] >= 40,
                 min_interval_s=0.0,
                 speak_fn=speak,
                 clock=lambda: t[0],
+                turn_phases=False,
             )
         self.assertTrue(ok)
         self.assertEqual(

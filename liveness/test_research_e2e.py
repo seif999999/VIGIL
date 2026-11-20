@@ -16,12 +16,14 @@ from live_runtime import InterruptFlag
 from research_e2e_decision import (
     FACENET_UNCERTAIN_GAP,
     IDENTITY_AGG_MEDIAN,
+    IDENTITY_CONFIDENT_MATCH_L2,
     IDENTITY_AGG_MIN,
     REASON_PASSIVE_PAD_UNCERTAIN,
     STAGE_STATUS,
     E2EDecision,
     E2EPhase,
     IdentityState,
+    apply_always_challenge1_route,
     apply_passive_mode_route,
     compare_agg_decisions,
     route_after_challenge1,
@@ -39,6 +41,7 @@ from research_e2e_challenge1 import (
     sample_single_instruction,
 )
 from research_e2e_pad import (
+    AUTH_PAD_REAL_MIN,
     FROZEN_PAD_MIN_VALID,
     FROZEN_PAD_REAL_MIN,
     FROZEN_PAD_SPOOF_MIN,
@@ -68,10 +71,15 @@ class FrozenPadConstantsTests(unittest.TestCase):
         self.assertEqual(FROZEN_PAD_SPOOF_MIN, 0.85)
         self.assertEqual(FROZEN_PAD_MIN_VALID, 5)
         self.assertEqual(MATCH_THRESHOLD, 9.0)
-        self.assertEqual(STAGE_STATUS["challenge2_voice"], "NOT_IMPLEMENTED")
-        self.assertEqual(STAGE_STATUS["facenet_uncertain_zone"], "NOT_AVAILABLE_NO_CALIBRATION")
+        self.assertEqual(STAGE_STATUS["challenge2_voice"], "IMPLEMENTED_OPERATING_POINT_NOT_CALIBRATED")
+        self.assertEqual(AUTH_PAD_REAL_MIN, 0.99)
+        self.assertEqual(
+            STAGE_STATUS["facenet_uncertain_zone"],
+            "OPERATING_POINT_7.0_9.0_NOT_CALIBRATED",
+        )
         self.assertEqual(STAGE_STATUS["challenge1_on_real_match"], "DISABLED_BY_THESIS")
-        self.assertIn("gray zone is still not activated", FACENET_UNCERTAIN_GAP)
+        self.assertIn("NOT calibrated", FACENET_UNCERTAIN_GAP)
+        self.assertIn("OPERATING POINT", FACENET_UNCERTAIN_GAP)
         self.assertIn("UNVALIDATED_FRIEND_THRESHOLD", FACENET_UNCERTAIN_GAP)
 
 
@@ -81,9 +89,9 @@ class PadBufferTests(unittest.TestCase):
         t0 = 100.0
         decision = None
         for i in range(5):
-            decision = buf.add(perf_t=t0 + i * 0.9, eval_row=_usable_eval(0.97))
+            decision = buf.add(perf_t=t0 + i * 0.9, eval_row=_usable_eval(0.99))
             self.assertIsNone(decision)
-        decision = buf.add(perf_t=t0 + 5.0, eval_row=_usable_eval(0.97))
+        decision = buf.add(perf_t=t0 + 5.0, eval_row=_usable_eval(0.99))
         self.assertIsNotNone(decision)
         assert decision is not None
         self.assertEqual(decision.state, "REAL")
@@ -137,7 +145,7 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertNotEqual(r.decision, E2EDecision.CHALLENGE1_REQUIRED)
 
     def test_uncertain_match_requires_c1(self) -> None:
-        idn = summarize_identity([(6.0, "Seif")])
+        idn = summarize_identity([(5.0, "Seif")])
         r = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
         self.assertEqual(r.decision, E2EDecision.CHALLENGE1_REQUIRED)
         self.assertEqual(r.phase, E2EPhase.AWAITING_CHALLENGE1)
@@ -151,13 +159,15 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertEqual(r.decision, E2EDecision.ACCEPT)
         self.assertEqual(r.phase, E2EPhase.ACCEPT)
 
-    def test_post_c1_uncertain_blocks_on_missing_c2(self) -> None:
+    def test_post_c1_uncertain_match_fusion_accepts(self) -> None:
         idn = summarize_identity([(5.0, "Seif")])
         r = route_after_pad_window(
             pad_state="UNCERTAIN", identity=idn, post_challenge1=True
         )
-        self.assertEqual(r.decision, E2EDecision.CHALLENGE2_UNAVAILABLE)
-        self.assertEqual(r.phase, E2EPhase.CHALLENGE2_BLOCKED)
+        self.assertEqual(r.decision, E2EDecision.ACCEPT)
+        self.assertEqual(r.phase, E2EPhase.ACCEPT)
+        self.assertEqual(r.reason, "post_c1_fusion_gesture_ok_not_spoof_match")
+        self.assertEqual(r.next_action, "accept_face_stage_research_only")
 
     def test_invalid_retries_then_deny(self) -> None:
         idn = summarize_identity([(5.0, "Seif")])
@@ -178,9 +188,29 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertEqual(r.reason, "identity_unavailable")
 
     def test_frozen_routing_unchanged_after_passive_wrapper_import(self) -> None:
-        idn = summarize_identity([(6.0, "Seif")])
+        idn = summarize_identity([(5.0, "Seif")])
         raw = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
         self.assertEqual(raw.decision, E2EDecision.CHALLENGE1_REQUIRED)
+
+    def test_always_c1_upgrades_confident_real_match(self) -> None:
+        idn = summarize_identity([(4.0, "Seif")])
+        raw = route_after_pad_window(pad_state="REAL", identity=idn)
+        self.assertEqual(raw.decision, E2EDecision.ACCEPT)
+        routed = apply_always_challenge1_route(raw, post_challenge1=False)
+        self.assertEqual(routed.decision, E2EDecision.CHALLENGE1_REQUIRED)
+        self.assertEqual(routed.phase, E2EPhase.AWAITING_CHALLENGE1)
+        self.assertEqual(routed.reason, "always_c1_joint_confident_real_and_match")
+
+    def test_always_c1_skips_post_c1_accept_upgrade(self) -> None:
+        idn = summarize_identity([(4.0, "Seif")])
+        raw = route_after_pad_window(
+            pad_state="REAL", identity=idn, post_challenge1=True
+        )
+        self.assertEqual(raw.decision, E2EDecision.ACCEPT)
+        self.assertEqual(
+            apply_always_challenge1_route(raw, post_challenge1=True),
+            raw,
+        )
 
     def test_challenge1_gesture_gates_post_pad_never_accept(self) -> None:
         ok = route_after_challenge1(succeeded_gesture=True, fail_reason="NONE")
@@ -192,21 +222,23 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertEqual(bad.decision, E2EDecision.DENY)
 
     def test_identity_threshold_rule_unchanged(self) -> None:
+        # MATCH_THRESHOLD 9.0 unchanged: just under is no longer MATCH but is
+        # still "recognized" (UNCERTAIN zone 6.0-9.0); 9.0 is UNKNOWN.
         under = summarize_identity([(8.999, "A")])
         over = summarize_identity([(9.0, "A")])
-        self.assertEqual(under.state, IdentityState.MATCH)
+        self.assertEqual(under.state, IdentityState.UNCERTAIN)
+        self.assertTrue(under.recognized)
         self.assertEqual(over.state, IdentityState.UNKNOWN)
+        self.assertFalse(over.recognized)
 
     def test_identity_uncertain_cases_not_silently_invented(self) -> None:
-        """REAL + identity-UNCERTAIN cannot be routed until calibration exists."""
-        # Binary FaceNet has no gray zone — distance always MATCH or UNKNOWN.
+        """Identity UNCERTAIN is an operating point, labelled not calibrated."""
         idn = summarize_identity([(8.5, "A")])
-        self.assertEqual(idn.state, IdentityState.MATCH)
-        self.assertNotIn("UNCERTAIN", idn.state.value)
-        # Documented gap remains explicit in stage status.
+        self.assertEqual(idn.state, IdentityState.UNCERTAIN)
+        self.assertEqual(IDENTITY_CONFIDENT_MATCH_L2, 7.0)
         self.assertEqual(
             STAGE_STATUS["facenet_uncertain_zone"],
-            "NOT_AVAILABLE_NO_CALIBRATION",
+            "OPERATING_POINT_7.0_9.0_NOT_CALIBRATED",
         )
 
     def test_window_min_l2_can_match_despite_mostly_unknown_frames(self) -> None:
@@ -240,7 +272,7 @@ class DecisionRoutingTests(unittest.TestCase):
         distances = [(11.0, "Seif")] * 9 + [(8.0, "Seif")]
         cmp = compare_agg_decisions(distances)
         self.assertTrue(cmp["decisions_differ"])
-        self.assertEqual(cmp["min"]["state"], "MATCH")
+        self.assertEqual(cmp["min"]["state"], "UNCERTAIN")
         self.assertEqual(cmp["median"]["state"], "UNKNOWN")
         self.assertEqual(cmp["threshold"], MATCH_THRESHOLD)
         self.assertEqual(cmp["threshold_status"], "UNVALIDATED_FRIEND_THRESHOLD")
@@ -306,11 +338,12 @@ class DecisionRoutingTests(unittest.TestCase):
         self.assertAlmostEqual(min_idn.median_distance or 0.0, 11.9299, places=3)
         self.assertEqual(min_idn.n_below_threshold, 8)
         self.assertTrue(min_idn.min_median_disagreement)
-        self.assertEqual(min_idn.state, IdentityState.MATCH)
+        # min L2 8.0188 is now in the UNCERTAIN zone (6.0-9.0): no direct ACCEPT.
+        self.assertEqual(min_idn.state, IdentityState.UNCERTAIN)
         self.assertEqual(med_idn.state, IdentityState.UNKNOWN)
         self.assertEqual(
             route_after_pad_window(pad_state="REAL", identity=min_idn).decision,
-            E2EDecision.ACCEPT,
+            E2EDecision.CHALLENGE1_REQUIRED,
         )
         self.assertEqual(
             route_after_pad_window(pad_state="REAL", identity=med_idn).decision,
@@ -339,7 +372,7 @@ class PassiveModeRoutingTests(unittest.TestCase):
         self.assertEqual(r.decision, E2EDecision.ACCEPT)
 
     def test_uncertain_match_denies_no_challenge(self) -> None:
-        idn = summarize_identity([(6.0, "Seif")])
+        idn = summarize_identity([(5.0, "Seif")])
         raw = route_after_pad_window(pad_state="UNCERTAIN", identity=idn)
         self.assertEqual(raw.decision, E2EDecision.CHALLENGE1_REQUIRED)
         r = apply_passive_mode_route(raw)
@@ -373,9 +406,8 @@ class PassiveModeRoutingTests(unittest.TestCase):
 
 class ResearchChallenge1Tests(unittest.TestCase):
     def test_single_instruction_left_right_only(self) -> None:
-        # Default is now 2 steps (Webots demo); 1-step stays available via
-        # sample_single_instruction / --c1-steps 1.
-        self.assertEqual(RESEARCH_C1_N_STEPS, 2)
+        # Default is 1 step; --c1-steps 2 stays available.
+        self.assertEqual(RESEARCH_C1_N_STEPS, 1)
         self.assertEqual(
             RESEARCH_C1_DIRECTIONS,
             (HeadDirection.LOOK_LEFT, HeadDirection.LOOK_RIGHT),
@@ -545,7 +577,8 @@ class CalibrationEvidenceReproduceTests(unittest.TestCase):
         for w in windows:
             distances = [(float(e["best_distance"]), "Seif") for e in w]
             idn = summarize_identity(distances, agg_policy=IDENTITY_AGG_MEDIAN)
-            self.assertEqual(idn.state, IdentityState.MATCH)
+            self.assertIn(idn.state, (IdentityState.MATCH, IdentityState.UNCERTAIN))
+            self.assertTrue(idn.recognized)
 
     def test_impostor_retest_log_windows_2_to_10(self) -> None:
         import re
@@ -589,7 +622,7 @@ class CalibrationEvidenceReproduceTests(unittest.TestCase):
             )
             self.assertEqual(idn_med.state, IdentityState.UNKNOWN)
             if w == 2:
-                self.assertEqual(idn_min.state, IdentityState.MATCH)
+                self.assertEqual(idn_min.state, IdentityState.UNCERTAIN)
                 self.assertAlmostEqual(min(ds), 8.0188, places=3)
                 self.assertAlmostEqual(med, 11.93, places=2)
                 self.assertEqual(idn_min.n_below_threshold, 8)
@@ -749,6 +782,27 @@ class ApiMismatchSmokeTests(unittest.TestCase):
 
 
 class SessionLoopSmokeTests(unittest.TestCase):
+    class _FrameReader:
+        def __init__(self, cap, **_kwargs):
+            self.cap = cap
+            self.seq = 0
+
+        def read(self):
+            ok, frame = self.cap.read()
+            self.seq += 1
+            return ok, frame ^ (self.seq % 256), self.seq
+
+        def release(self):
+            self.cap.release()
+
+        def get(self, prop):
+            return self.cap.get(prop)
+
+    def setUp(self):
+        ui = patch("session_shutdown._OPENCV_UI_CLOSED", False)
+        ui.start()
+        self.addCleanup(ui.stop)
+
     class _StubDisplayLoop:
         def __init__(self, **kwargs):
             pass
@@ -785,8 +839,8 @@ class SessionLoopSmokeTests(unittest.TestCase):
         fas = SimpleNamespace(
             error=None,
             predicted_class=SimpleNamespace(value="REAL"),
-            real_score_avg=0.98,
-            spoof_score_combined=0.02,
+            real_score_avg=0.995,
+            spoof_score_combined=0.005,
         )
         match = SimpleNamespace(
             error=None,
@@ -850,6 +904,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             c1_started["n"] += 1
             return SimpleNamespace(
                 succeeded_gesture=True,
+                wall_ms=1.0, step_results=[], binding_session_id=_k["binding_session_id"],
                 fail_reason=Challenge1FailReason.NONE,
                 outcome=None,
             )
@@ -859,6 +914,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             camera=0,
             min_interval_ms=0.0,
             no_tts=True,
+            attempt_log_dir=None,
             c1_timeout_ms=18000.0,
             c1_baseline_ms=700.0,
             c1_hold_ms=400.0,
@@ -878,6 +934,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             patch.object(mod, "load_live_enrollments", return_value=enroll_db),
             patch.object(mod, "identity_embedding_count", return_value=1),
             patch.object(mod, "_open_camera", return_value=fake_cap),
+            patch.object(mod, "LatestFrameReader", self._FrameReader),
             patch.object(mod, "run_research_challenge1_interactive", side_effect=fake_c1),
             patch.object(mod, "match_identity", return_value=match),
             patch.object(mod, "evaluate_research_facenet_evidence", return_value=valid_ev),
@@ -898,6 +955,23 @@ class SessionLoopSmokeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(c1_started["n"], 0)  # no Challenge 1 on REAL+MATCH
         self.assertGreaterEqual(fake_fasnet.analyze_full_frame.call_count, 5)
+
+    def test_smoke_run_does_not_touch_default_sessions_jsonl(self) -> None:
+        from datetime import datetime, timezone
+
+        from attempt_logger import DEFAULT_LOG_DIR
+
+        day = datetime.now(timezone.utc).strftime("%Y%m%d")
+        path = DEFAULT_LOG_DIR / f"sessions_{day}.jsonl"
+        size_before = path.stat().st_size if path.exists() else None
+        mtime_before = path.stat().st_mtime if path.exists() else None
+        self.test_real_match_accepts_without_challenge1()
+        if size_before is None:
+            self.assertFalse(path.exists())
+        else:
+            st = path.stat()
+            self.assertEqual(st.st_size, size_before)
+            self.assertEqual(st.st_mtime, mtime_before)
 
     def test_uncertain_match_starts_challenge1(self) -> None:
         import live_research_e2e_auth as mod
@@ -959,8 +1033,12 @@ class SessionLoopSmokeTests(unittest.TestCase):
         interrupt = InterruptFlag()
         c1_started = {"n": 0}
 
+        polls = 0
+
         def poll(_ms=1):
-            return -1
+            nonlocal polls
+            polls += 1
+            return ord("q") if polls > 80 else -1
 
         def fast_window(self, *, perf_t, eval_row):
             if self.window_t0_perf is None:
@@ -977,6 +1055,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             interrupt.set()
             return SimpleNamespace(
                 succeeded_gesture=True,
+                wall_ms=1.0, step_results=[], binding_session_id=_k["binding_session_id"],
                 fail_reason=Challenge1FailReason.NONE,
                 outcome=SimpleNamespace(
                     decision=SimpleNamespace(value="ACCEPT"), reason="diag"
@@ -988,6 +1067,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             camera=0,
             min_interval_ms=0.0,
             no_tts=True,
+            attempt_log_dir=None,
             c1_timeout_ms=18000.0,
             c1_baseline_ms=700.0,
             c1_hold_ms=400.0,
@@ -1007,6 +1087,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             patch.object(mod, "load_live_enrollments", return_value=enroll_db),
             patch.object(mod, "identity_embedding_count", return_value=1),
             patch.object(mod, "_open_camera", return_value=fake_cap),
+            patch.object(mod, "LatestFrameReader", self._FrameReader),
             patch.object(mod, "run_research_challenge1_interactive", side_effect=fake_c1),
             patch.object(mod, "match_identity", return_value=match),
             patch.object(mod, "evaluate_research_facenet_evidence", return_value=valid_ev),

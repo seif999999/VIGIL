@@ -5,6 +5,9 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from functools import partial
+
+import live_enrollment
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,7 +25,11 @@ from facenet_identity import (
 )
 from fasnet_liveness import FasNetClass, FasNetResult
 from live_enrollment import (
+    ENROLL_PHRASE_CENTER,
     ENROLL_PHRASE_START,
+    ENROLL_PHRASE_TURN_LEFT,
+    ENROLL_PHRASE_TURN_RIGHT,
+    LIVE_ENROLL_TURN_COUNT_PER_SIDE,
     LIVE_ENROLL_MIN_SAMPLE_SPACING_S,
     LIVE_ENROLL_TARGET_COUNT,
     EnrollSpeechSequencer,
@@ -59,6 +66,33 @@ def _fake_det(*, face_count: int = 1, decision: str = "FACE_OK"):
         decision=SimpleNamespace(value=decision),
         faces=[face] if face_count >= 1 else [],
     )
+
+
+class _PhaseDetector:
+    """Fake detector: yaw follows the number of embeddings produced so far.
+
+    n < target: frontal (yaw 0); next 5: left (yaw +0.25); then right (-0.25).
+    Pass stay_frontal=True to keep yaw 0 forever (never turns).
+    """
+
+    def __init__(self, target: int, *, stay_frontal: bool = False) -> None:
+        self.target = target
+        self.stay_frontal = stay_frontal
+        self.n = 0
+
+    def detect(self, _frame):
+        per = LIVE_ENROLL_TURN_COUNT_PER_SIDE
+        nose_x = 50.0
+        if not self.stay_frontal:
+            if self.n >= self.target + per:
+                nose_x = 40.0  # yaw -0.25
+            elif self.n >= self.target:
+                nose_x = 60.0  # yaw +0.25
+        det = _fake_det()
+        det.faces[0].landmarks = np.array(
+            [[30, 40], [70, 40], [nose_x, 60], [35, 80], [65, 80]], dtype=np.float32
+        )
+        return det
 
 
 def _real_fas(real_mass: float = 0.97) -> FasNetResult:
@@ -395,7 +429,13 @@ class VoiceEnrollTests(unittest.TestCase):
             e = (e / np.linalg.norm(e) * 8.0).tolist()
             return e, SimpleNamespace(aligned_bgr=frame_in.copy()), 1.0, None
 
-        mock_embed.side_effect = _embed_side_effect
+        pd = _PhaseDetector(3)
+
+        def _embed_counted(frame_in, lm, onnx_fwd=None, **kwargs):
+            pd.n += 1
+            return _embed_side_effect(frame_in, lm, onnx_fwd=onnx_fwd, **kwargs)
+
+        mock_embed.side_effect = _embed_counted
         spoken: list[str] = []
         t = [0.0]
 
@@ -409,17 +449,21 @@ class VoiceEnrollTests(unittest.TestCase):
         def read_side_effect():
             n_reads["n"] += 1
             t[0] += 0.05
-            if n_reads["n"] > 12:
+            if n_reads["n"] > 60:
                 return False, None
             return True, np.full_like(frame, n_reads["n"], dtype=np.uint8)
 
         cap.read.side_effect = read_side_effect
-        detector = MagicMock()
-        detector.detect.return_value = _fake_det()
+        detector = pd
         fasnet = MagicMock()
         fasnet.analyze_full_frame.return_value = _real_fas()
         facenet = MagicMock()
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(live_enrollment, "append_enrollment_log",
+                         side_effect=partial(live_enrollment.append_enrollment_log,
+                                             path=Path(td) / "live_enroll_log.jsonl")),
+        ):
             ok, _msg = run_live_enroll_loop(
                 cap=cap,
                 window="t",
@@ -436,6 +480,61 @@ class VoiceEnrollTests(unittest.TestCase):
             )
         self.assertTrue(ok)
         self.assertIn(enroll_success_line("user_1"), spoken)
+        i_l = spoken.index(ENROLL_PHRASE_TURN_LEFT)
+        i_r = spoken.index(ENROLL_PHRASE_TURN_RIGHT)
+        i_c = spoken.index(ENROLL_PHRASE_CENTER)
+        i_s = spoken.index(enroll_success_line("user_1"))
+        self.assertLess(i_l, i_r)
+        self.assertLess(i_r, i_c)
+        self.assertLess(i_c, i_s)
+
+    @patch("live_enrollment.embed_with_scrfd_align")
+    def test_no_turn_fails_and_saves_nothing(self, mock_embed: MagicMock) -> None:
+        frame = np.random.randint(0, 255, (240, 320, 3), dtype=np.uint8)
+        pd = _PhaseDetector(LIVE_ENROLL_TARGET_COUNT, stay_frontal=True)
+        t = [0.0]
+
+        def _embed(frame_in, lm, onnx_fwd=None, **kwargs):
+            pd.n += 1
+            t[0] += 0.5
+            e = np.random.randn(128).astype(np.float64)
+            return (e / np.linalg.norm(e) * 8.0).tolist(), None, 1.0, None
+
+        mock_embed.side_effect = _embed
+        spoken: list[str] = []
+        cap = MagicMock()
+        cap.read.return_value = (True, frame)
+        fasnet = MagicMock()
+        fasnet.analyze_full_frame.return_value = _real_fas()
+
+        def speak(text: str, *, blocking: bool = False) -> None:
+            spoken.append(text)
+
+        def clock() -> float:
+            t[0] += 0.05
+            return t[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            live_path = Path(td) / "live.json"
+            ok, msg = run_live_enroll_loop(
+                cap=cap,
+                window="t",
+                detector=pd,
+                fasnet=fasnet,
+                facenet=MagicMock(),
+                identity="user_1",
+                live_path=live_path,
+                poll_key=lambda _ms: 0,
+                interrupt_check=lambda: False,
+                min_interval_s=0.0,
+                speak_fn=speak,
+                clock=clock,
+            )
+            self.assertFalse(live_path.exists())
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith("timeout in left phase"), msg)
+        self.assertIn(ENROLL_PHRASE_TURN_LEFT, spoken)
+        self.assertNotIn(enroll_success_line("user_1"), spoken)
 
 
 class DupCameraEnrollTests(unittest.TestCase):
@@ -468,8 +567,10 @@ class DupCameraEnrollTests(unittest.TestCase):
             e = base_emb + delta * max(1, step)
             e = e / np.linalg.norm(e) * 8.0
             t[0] += LIVE_ENROLL_MIN_SAMPLE_SPACING_S + 0.02
+            pd.n += 1
             return e.tolist(), SimpleNamespace(aligned_bgr=frame_in.copy()), 1.0, None
 
+        pd = _PhaseDetector(LIVE_ENROLL_TARGET_COUNT)
         mock_embed.side_effect = _embed_side_effect
         t = [0.0]
         spoken: list[str] = []
@@ -483,8 +584,7 @@ class DupCameraEnrollTests(unittest.TestCase):
 
         reader = LatestFrameReader(DupCap())
         try:
-            detector = MagicMock()
-            detector.detect.return_value = _fake_det()
+            detector = pd
             fasnet = MagicMock()
             fasnet.analyze_full_frame.return_value = _real_fas()
             facenet = MagicMock()
@@ -493,7 +593,12 @@ class DupCameraEnrollTests(unittest.TestCase):
                 "live_enrollment.read_fresh_frame",
                 side_effect=_read_fresh_frame,
             ):
-                with tempfile.TemporaryDirectory() as td:
+                with (
+                    tempfile.TemporaryDirectory() as td,
+                    patch.object(live_enrollment, "append_enrollment_log",
+                                 side_effect=partial(live_enrollment.append_enrollment_log,
+                                                     path=Path(td) / "live_enroll_log.jsonl")),
+                ):
                     ok, _msg = run_live_enroll_loop(
                         cap=reader,
                         window="t",
@@ -611,6 +716,238 @@ class EmptyGalleryTests(unittest.TestCase):
         m = match_identity(embs[0], merged, enrollment_index=idx)
         self.assertTrue(m.recognized)
         self.assertEqual(m.identity, "user_1")
+
+
+class TurnPhaseTests(unittest.TestCase):
+    def _det_yaw(self, yaw: float):
+        det = _fake_det()
+        det.faces[0].landmarks = np.array(
+            [[30, 40], [70, 40], [50.0 + 40.0 * yaw, 60], [35, 80], [65, 80]],
+            dtype=np.float32,
+        )
+        return det
+
+    def _try(self, phase: str, yaw: float):
+        sess = LiveEnrollmentCapture(identity="t")
+        sess.phase = phase
+        emb = np.ones(128, dtype=np.float32) * 10.0
+        with patch(
+            "live_enrollment.embed_with_scrfd_align",
+            return_value=(emb, None, 0.0, None),
+        ) as m:
+            ok = sess.try_add_frame(
+                np.zeros((120, 120, 3), np.uint8),
+                det=self._det_yaw(yaw),
+                fas=_real_fas(),
+                onnx_fwd=None,
+                now=1.0,
+            )
+        return sess, ok, m
+
+    def test_left_phase(self) -> None:
+        sess, ok, m = self._try("left", 0.25)
+        self.assertTrue(ok)
+        self.assertEqual(len(sess.turned["left"]), 1)
+        self.assertEqual(len(sess.turned["right"]), 0)
+        self.assertEqual(sess.embeddings, [])
+        self.assertEqual(sess.yaws, [])
+        self.assertAlmostEqual(sess.turned_yaws["left"][0], 0.25, places=3)
+        self.assertIn("max_abs_yaw", m.call_args.kwargs)
+        cases = ((-0.25, "wrong_side"), (0.08, "turn_too_small"), (1.0, "turn_too_far"))
+        for yaw, reason in cases:
+            sess, ok, _ = self._try("left", yaw)
+            self.assertFalse(ok)
+            self.assertEqual(sess.last_reject, reason)
+            self.assertEqual(sess.embeddings, [])
+            self.assertEqual(sess.turned["left"], [])
+
+    def test_right_phase(self) -> None:
+        sess, ok, _ = self._try("right", -0.25)
+        self.assertTrue(ok)
+        self.assertEqual(len(sess.turned["right"]), 1)
+        self.assertEqual(sess.embeddings, [])
+        cases = ((0.25, "wrong_side"), (-0.08, "turn_too_small"), (-1.0, "turn_too_far"))
+        for yaw, reason in cases:
+            sess, ok, _ = self._try("right", yaw)
+            self.assertFalse(ok)
+            self.assertEqual(sess.last_reject, reason)
+
+    def test_frontal_phase_unchanged(self) -> None:
+        sess, ok, m = self._try("frontal", 0.25)
+        self.assertFalse(ok)
+        self.assertEqual(sess.last_reject, "not_frontal")
+        sess, ok, m = self._try("frontal", 0.0)
+        self.assertTrue(ok)
+        self.assertNotIn("max_abs_yaw", m.call_args.kwargs)
+
+    def test_phase_done(self) -> None:
+        sess = LiveEnrollmentCapture(identity="t", target_count=2)
+        self.assertFalse(sess.phase_done())
+        sess.embeddings = [[0.0], [1.0]]
+        self.assertTrue(sess.phase_done())
+        sess.phase = "left"
+        self.assertFalse(sess.phase_done())
+        sess.turned["left"] = [[0.0]] * LIVE_ENROLL_TURN_COUNT_PER_SIDE
+        self.assertTrue(sess.phase_done())
+        self.assertTrue(sess.finish_ok())
+        self.assertFalse(sess.all_phases_done())
+
+    def test_hint_turn_phase_skips_frontal_check(self) -> None:
+        from live_enrollment import (
+            ENROLL_HINT_FACE_CAMERA,
+            ENROLL_HINT_NONE,
+            enroll_hint_for_detection,
+        )
+
+        det = self._det_yaw(0.3)
+        self.assertEqual(enroll_hint_for_detection(det, phase="left"), ENROLL_HINT_NONE)
+        self.assertEqual(enroll_hint_for_detection(det), ENROLL_HINT_FACE_CAMERA)
+
+    def test_spoken_failure_reason_per_phase(self) -> None:
+        from live_enrollment import _spoken_failure_reason
+
+        sess = LiveEnrollmentCapture(identity="t")
+        sess.reject_stats.note("wrong_side")
+        sess.phase = "left"
+        self.assertEqual(_spoken_failure_reason(sess, _fake_det()), ENROLL_PHRASE_TURN_LEFT)
+        sess.phase = "right"
+        self.assertEqual(_spoken_failure_reason(sess, _fake_det()), ENROLL_PHRASE_TURN_RIGHT)
+
+
+class TurnedSaveTests(unittest.TestCase):
+    def _embs(self, n: int) -> list[list[float]]:
+        return [(np.random.randn(128) * 3.0).tolist() for _ in range(n)]
+
+    def test_save_with_turned(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "live.json"
+            turned = {"left": self._embs(5), "right": self._embs(5)}
+            save_live_identity_embeddings(
+                "u", self._embs(15), path=path, turned_embeddings=turned
+            )
+            rec = json.loads(path.read_text(encoding="utf-8"))["identities"]["u"]
+            self.assertEqual(len(rec["embeddings"]), 15)
+            self.assertEqual(len(rec["turned_embeddings"]["left"]), 5)
+            self.assertEqual(len(rec["turned_embeddings"]["right"]), 5)
+            idx = build_enrollment_index(load_enrollments(path))
+            self.assertEqual(idx["matrices"]["u"].shape[0], 15)
+
+    def test_partial_side_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "live.json"
+            turned = {"left": self._embs(5), "right": self._embs(4)}
+            with self.assertRaises(ValueError):
+                save_live_identity_embeddings(
+                    "u", self._embs(15), path=path, turned_embeddings=turned
+                )
+            self.assertFalse(path.exists())
+
+
+class FrontalGateAndHintTests(unittest.TestCase):
+    def _det_with_nose_x(self, nose_x: float):
+        det = _fake_det()
+        det.faces[0].landmarks = np.array(
+            [[30, 40], [70, 40], [nose_x, 60], [35, 80], [65, 80]], dtype=np.float32
+        )
+        return det
+
+    def _try(self, det):
+        sess = LiveEnrollmentCapture(identity="t")
+        emb = np.ones(128, dtype=np.float32) * 10.0
+        with patch(
+            "live_enrollment.embed_with_scrfd_align",
+            return_value=(emb, None, 0.0, None),
+        ):
+            ok = sess.try_add_frame(
+                np.zeros((120, 120, 3), np.uint8),
+                det=det,
+                fas=_real_fas(),
+                onnx_fwd=None,
+                now=1.0,
+            )
+        return sess, ok
+
+    def test_frontal_accepted(self) -> None:
+        sess, ok = self._try(self._det_with_nose_x(50.0))
+        self.assertTrue(ok)
+        self.assertEqual(len(sess.yaws), 1)
+
+    def test_side_face_rejected(self) -> None:
+        # yaw = (nose_x - 50) / 40 -> 56 gives 0.15 > 0.10
+        sess, ok = self._try(self._det_with_nose_x(56.0))
+        self.assertFalse(ok)
+        self.assertEqual(sess.last_reject, "not_frontal")
+        self.assertEqual(sess.reject_stats.dominant(), "not_frontal")
+
+    def test_hint_for_detection(self) -> None:
+        from live_enrollment import (
+            ENROLL_HINT_FACE_CAMERA,
+            ENROLL_HINT_MULTI_FACE,
+            ENROLL_HINT_NO_FACE,
+            ENROLL_HINT_NONE,
+            enroll_hint_for_detection,
+        )
+
+        self.assertEqual(
+            enroll_hint_for_detection(_fake_det(face_count=0, decision="NO_FACE")),
+            ENROLL_HINT_NO_FACE,
+        )
+        self.assertEqual(
+            enroll_hint_for_detection(_fake_det(face_count=2, decision="MULTI")),
+            ENROLL_HINT_MULTI_FACE,
+        )
+        self.assertEqual(
+            enroll_hint_for_detection(self._det_with_nose_x(56.0)),
+            ENROLL_HINT_FACE_CAMERA,
+        )
+        self.assertEqual(
+            enroll_hint_for_detection(self._det_with_nose_x(50.0)), ENROLL_HINT_NONE
+        )
+
+    def test_hint_persistence_cooldown_and_busy(self) -> None:
+        from live_enrollment import (
+            ENROLL_HINT_FACE_CAMERA,
+            ENROLL_HINT_NONE,
+            ENROLL_PHRASE_FACE_CAMERA,
+            _EnrollHintState,
+            _maybe_speak_enroll_hint,
+        )
+
+        class Seq:
+            def __init__(self) -> None:
+                self.said: list[str] = []
+                self.busy = False
+
+            def idle(self) -> bool:
+                return not self.busy
+
+            def say(self, p: str) -> None:
+                self.said.append(p)
+
+        seq = Seq()
+        st = _EnrollHintState()
+        h = ENROLL_HINT_FACE_CAMERA
+        f = _maybe_speak_enroll_hint
+        self.assertFalse(f(st, h, 10.0, seq, started=True))
+        self.assertFalse(f(st, h, 10.9, seq, started=True))
+        # not started: never speaks
+        self.assertFalse(f(st, h, 11.5, seq, started=False))
+        # busy sequencer
+        seq.busy = True
+        self.assertFalse(f(st, h, 11.5, seq, started=True))
+        seq.busy = False
+        self.assertTrue(f(st, h, 11.6, seq, started=True))
+        self.assertEqual(seq.said, [ENROLL_PHRASE_FACE_CAMERA])
+        # cooldown
+        self.assertFalse(f(st, h, 13.0, seq, started=True))
+        self.assertTrue(f(st, h, 14.7, seq, started=True))
+        # reset via NONE then persistence restarts
+        self.assertFalse(f(st, ENROLL_HINT_NONE, 20.0, seq, started=True))
+        self.assertFalse(f(st, h, 20.5, seq, started=True))
+        self.assertFalse(f(st, h, 21.4, seq, started=True))
+        self.assertTrue(f(st, h, 21.6, seq, started=True))
 
 
 if __name__ == "__main__":

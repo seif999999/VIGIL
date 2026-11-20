@@ -27,46 +27,30 @@ def _headless_cv2():
 
 class DisplayLoopTests(unittest.TestCase):
     def test_display_runs_faster_than_slow_publish(self) -> None:
-        frames = {"n": 0}
-        stop = threading.Event()
+        shown = []
+        done = threading.Event()
 
-        class Cap:
-            def read(self):
-                frames["n"] += 1
-                if frames["n"] > 400:
-                    stop.set()
-                return True, np.zeros((48, 64, 3), dtype=np.uint8)
+        def on_frame():
+            shown.append(1)
+            if len(shown) >= 6:
+                done.set()
 
-        with _headless_cv2():
+        with _headless_cv2(), patch("session_shutdown.opencv_ui_is_closed", return_value=False):
+            cap = SimpleNamespace(read=lambda: (True, np.zeros((48, 64, 3), dtype=np.uint8)))
             loop = ResearchDisplayLoop(
-                cap=Cap(),
+                cap=cap,
                 window="test",
                 draw_hud_fn=lambda *_a, **_k: None,
                 poll_key_fn=lambda _m: -1,
+                on_frame_shown=on_frame,
             )
+            loop.publish(HudSnapshot(SimpleNamespace(), SimpleNamespace(), 0.0,
+                                     "FACE_OK", 1, None, None, None, None, "frames_ok", False))
             loop.start()
-            t0 = time.perf_counter()
-            publishes = 0
-            while not stop.is_set() and (time.perf_counter() - t0) < 2.0:
-                loop.publish(
-                    HudSnapshot(
-                        attempt=SimpleNamespace(),
-                        pad_buf=SimpleNamespace(),
-                        perf_now=time.perf_counter(),
-                        face_decision="FACE_OK",
-                        face_count=1,
-                        live_distance=None,
-                        live_recognized=None,
-                        live_matched_name=None,
-                        box_xyxy=None,
-                        camera_state="frames_ok",
-                        debug=False,
-                    )
-                )
-                publishes += 1
-                time.sleep(0.08)
-            loop.stop()
-        self.assertGreater(frames["n"], publishes + 5)
+            try:
+                self.assertTrue(done.wait(2.0), "Display did not render six frames from one snapshot")
+            finally:
+                loop.stop()
 
     def test_publish_nonblocking_under_lock(self) -> None:
         loop = ResearchDisplayLoop(
