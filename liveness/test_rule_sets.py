@@ -150,7 +150,8 @@ class RuleSetGestureTests(unittest.TestCase):
         base = _motion_frames(HeadDirection.LOOK_LEFT, yaws=[0.14, 0.14, 0.14, 0.14])
         bob = np.zeros(128, dtype=np.float64)
         bob[1] = 1.0
-        base[2].embedding = bob
+        base[1].embedding = bob
+        base[2].embedding = bob  # 12-14: S2+ needs 2 consecutive bad frames
         mats = _gallery(alice=True, bob=True)
         v = verdict_from_step_frames(base, expected_identity="alice", matrices=mats)
         self.assertEqual(v.verdict_b2, VERDICT_DENY)
@@ -255,7 +256,7 @@ class ShadowSameFaceNoAbortTests(unittest.TestCase):
         alice = np.zeros(128); alice[0] = 1.0
         bob = np.zeros(128); bob[1] = 1.0
         aborts = []
-        for i, emb in enumerate([alice, bob, alice, alice]):
+        for i, emb in enumerate([alice, bob, bob, alice]):
             t[0] = (i + 1) * 0.3
             aborts.append(tr.observe(phase="WAIT_MOVE", face_count=1,
                                      pose=_pose(0.14), embedding=emb))
@@ -275,12 +276,94 @@ class ShadowSameFaceNoAbortTests(unittest.TestCase):
         self.assertEqual((v.verdict_b2, v.verdict_plus), (VERDICT_DENY, VERDICT_DENY))
         self.assertIn(REASON_B2_FACE_CHANGED, v.verdict_b2_reason)
         self.assertEqual(v.plus_first_fail_reason, REASON_PLUS_FACE_CHANGED)
-        self.assertAlmostEqual(v.plus_first_fail_ms, 600.0)
+        self.assertAlmostEqual(v.plus_first_fail_ms, 900.0)  # 2nd consecutive bad frame
 
     def test_gesture_fail_keeps_face_reason(self):
         _a, v = self._run(False, "TIMEOUT")
         self.assertIn(REASON_B2_FACE_CHANGED, v.verdict_b2_reason)
         self.assertIn(REASON_PLUS_FACE_CHANGED, v.verdict_plus_reason)
+
+
+class PlusRules1214Tests(unittest.TestCase):
+    """12-14 S2+ only: consecutive same-face frames, face-scale jump; B2 unchanged."""
+
+    def _frames(self, n=8, yaw=0.14):
+        fr = _motion_frames(HeadDirection.LOOK_LEFT, yaws=[yaw] * n)
+        a = np.zeros(128); a[0] = 1.0
+        for f in fr:
+            f.embedding = a.copy()
+            f.face_wh = (100.0, 120.0)
+        return fr
+
+    def test_single_blink_frame_denies_b2_only(self):
+        fr = self._frames()
+        bob = np.zeros(128); bob[1] = 1.0
+        fr[3].embedding = bob
+        v = verdict_from_step_frames(fr, expected_identity="alice",
+                                     matrices=_gallery(alice=True, bob=True))
+        self.assertEqual(v.verdict_b2, VERDICT_DENY)
+        self.assertIn(REASON_B2_FACE_CHANGED, v.verdict_b2_reason)
+        self.assertNotIn("face_changed", v.verdict_plus_reason)
+
+    def test_face_scale_jump_denies_plus_only(self):
+        from research_rule_sets import REASON_PLUS_FACE_SCALE
+        fr = self._frames()
+        for f in fr[5:]:
+            f.face_wh = (130.0, 160.0)  # 1.30x / 1.33x like a rotated print
+        v = verdict_from_step_frames(fr, expected_identity="alice", matrices=_gallery())
+        self.assertEqual(v.verdict_plus, VERDICT_DENY)
+        self.assertIn(REASON_PLUS_FACE_SCALE, v.verdict_plus_reason)
+        self.assertNotIn("scale", v.verdict_b2_reason)
+
+    def test_face_scale_within_limit_not_flagged(self):
+        fr = self._frames()
+        for f in fr[5:]:
+            f.face_wh = (107.0, 126.0)  # 1.07x: max accepted genuine
+        v = verdict_from_step_frames(fr, expected_identity="alice", matrices=_gallery())
+        self.assertNotIn("scale", v.verdict_plus_reason)
+
+    def _tracker(self, direction=HeadDirection.LOOK_LEFT):
+        t = [0.0]
+        tr = C1OnlineVerdictTracker(direction=direction, expected_identity="alice",
+                                    enrollment_index={"matrices": _gallery(alice=True, bob=True)},
+                                    enrollments=None, shadow=True, step_timer_t0=0.0,
+                                    clock=lambda: t[0])
+        tr.set_baseline(_pose(0.0))
+        return tr, t
+
+    def test_tracker_scale_then_finalize_deny(self):
+        from research_rule_sets import REASON_PLUS_FACE_SCALE
+        tr, t = self._tracker()
+        a = np.zeros(128); a[0] = 1.0
+        for i, wh in enumerate([(100, 120)] * 3 + [(100, 120), (140, 170), (140, 170)]):
+            t[0] = (i + 1) * 0.3
+            tr.observe(phase="WAIT_MOVE", face_count=1, pose=_pose(0.14), embedding=a,
+                       face_wh=wh)
+        self.assertEqual(tr.plus_first_fail_reason, REASON_PLUS_FACE_SCALE)
+        v = tr.finalize_with_session(gesture_ok=True, fail_reason="NONE")
+        self.assertEqual(v.verdict_b2, VERDICT_ACCEPT)
+        self.assertEqual(v.verdict_plus, VERDICT_DENY)
+        self.assertIn(REASON_PLUS_FACE_SCALE, v.verdict_plus_reason)
+
+    def test_wrong_direction_tracked_even_when_face_check_fails(self):
+        tr, t = self._tracker(direction=HeadDirection.LOOK_RIGHT)
+        bob = np.zeros(128); bob[1] = 1.0
+        for i, yaw in enumerate([0.0, 0.3, 0.6]):  # turning LEFT on a RIGHT challenge
+            t[0] = (i + 1) * 0.3
+            tr.observe(phase="WAIT_MOVE", face_count=1, pose=_pose(yaw), embedding=bob)
+        self.assertEqual(tr.plus_first_fail_reason, "wrong_direction")
+
+    def test_tracker_plus_abort_needs_two_consecutive(self):
+        tr, t = self._tracker()
+        a = np.zeros(128); a[0] = 1.0
+        bob = np.zeros(128); bob[1] = 1.0
+        out = []
+        for i, e in enumerate([a, bob, a, bob, bob]):
+            t[0] = (i + 1) * 0.3
+            out.append(tr.observe(phase="WAIT_MOVE", face_count=1, pose=_pose(0.14), embedding=e))
+        self.assertIsNotNone(out[1][0]); self.assertIsNone(out[1][1])  # B2 1 frame, S2+ not
+        self.assertIsNone(out[3][1])
+        self.assertIn("plus_face_changed", out[4][1])
 
 
 if __name__ == "__main__":

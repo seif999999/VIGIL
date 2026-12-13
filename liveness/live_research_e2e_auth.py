@@ -112,6 +112,7 @@ from research_e2e_challenge1 import (
 from research_rule_sets import (
     C2RuleSetRunConfig,
     VERDICT_ACCEPT,
+    VERDICT_DENY,
     format_dual_verdict_console,
     format_c2_dual_verdict_console,
     parse_rules_flag,
@@ -368,8 +369,13 @@ def _mark_session_final_decision(attempt: AttemptState) -> None:
     elif getattr(attempt, "rules_shadow", False):
         if getattr(attempt, "verdict_b2", ""):
             # S2 shadow: verdict_plus = the live S2+ final decision
-            attempt.verdict_plus = _val_decision(attempt.last_decision)
-            attempt.verdict_plus_reason = str(attempt.last_reason or "")
+            _live = _val_decision(attempt.last_decision)
+            # 12-14: when the turn tracker already denied S2+, keep its first-fired reason
+            # (the live session reason, e.g. STATIC_NO_MOVE, came later). Decision unchanged.
+            if not (_live == VERDICT_DENY and attempt.verdict_plus == VERDICT_DENY
+                    and attempt.verdict_plus_reason):
+                attempt.verdict_plus_reason = str(attempt.last_reason or "")
+            attempt.verdict_plus = _live
             if attempt.pre_c1_hard_deny_reason and attempt.verdict_b2 == VERDICT_ACCEPT:
                 attempt.verdict_b2 = "DENY"
                 attempt.verdict_b2_reason = f"pre_c1_{attempt.pre_c1_hard_deny_reason}"
@@ -438,6 +444,8 @@ def _flush_session_jsonl(
             c1_step_results=attempt.c1_step_results,
         )
         attempt.defer_session_jsonl = False
+        # 12-14: reset path also calls tele.abandon(), which wrote this row a 2nd time.
+        attempt.session_row_written_for = str(getattr(attempt, "session_id", ""))
     except Exception as exc:  # noqa: BLE001
         e2e_print(f"[WARN] session jsonl write failed: {exc}")
 
@@ -2613,9 +2621,13 @@ def run_session(
                         )
                     _mark_session_final_decision(attempt)
                     continue
-                if attempt.rules_shadow and gesture_ok and attempt.plus_first_fail_reason:
+                if (
+                    (attempt.rules_shadow or attempt.rules_set != "baseline")
+                    and gesture_ok and attempt.plus_first_fail_reason
+                ):
                     # 12-11 review: shadow let the turn continue for B2; S2+ still denies
                     # on its own rule (e.g. wrong direction) that fired first.
+                    # 12-14: also plain S2+ runs (face-scale rule is judged at turn end).
                     attempt.phase = E2EPhase.DENY
                     attempt.last_decision = E2EDecision.DENY
                     attempt.last_reason = f"challenge1_failed:{attempt.plus_first_fail_reason}"

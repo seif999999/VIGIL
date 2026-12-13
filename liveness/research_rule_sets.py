@@ -26,6 +26,14 @@ PLUS_SAME_FACE_EVERY_FRAME = True
 
 REASON_B2_FACE_CHANGED = "b2_face_changed"
 REASON_PLUS_FACE_CHANGED = "plus_face_changed"
+# 12-14 S2+ (data: 3 robot sessions, see memory vigil-robot-session-2026-12-13):
+# a single blink/downward-glance frame reached L2 9.5-10 and denied genuine users; other
+# people stayed bad for 5-9 frames. S2+ needs this many consecutive bad frames; B2 keeps 1.
+PLUS_SAME_FACE_MIN_CONSECUTIVE = 2
+# Rotated print grew the face box 1.38-1.60x during the turn; accepted genuine <= 1.07x.
+PLUS_FACE_SCALE_MAX = 1.15
+PLUS_FACE_SCALE_BASELINE_FRAMES = 3
+REASON_PLUS_FACE_SCALE = "plus_face_scale_jump"
 VERDICT_ACCEPT = "ACCEPT"
 VERDICT_DENY = "DENY"
 
@@ -124,6 +132,7 @@ class C1ConsumedFrame:
     baseline: PoseProxies | None
     pose: PoseProxies | None
     embedding: np.ndarray | None = None
+    face_wh: tuple[float, float] | None = None  # detector box width/height (px)
 
 
 @dataclass
@@ -218,7 +227,6 @@ def _apply_same_face(
     if not enabled:
         return None, None
     b2_fail: str | None = None
-    plus_fail: str | None = None
     for fr in frames:
         if fr.phase not in _CHALLENGE_PHASES:
             continue
@@ -228,17 +236,47 @@ def _apply_same_face(
             matrices=matrices,
             for_b2=True,
         )
-        pl = same_face_fail_reason(
-            fr.embedding,
-            expected_identity=expected_identity,
-            matrices=matrices,
-            for_b2=False,
-        )
-        if b2 and b2_fail is None:
+        if b2:
             b2_fail = b2
-        if pl and plus_fail is None:
-            plus_fail = pl
+            break
+    plus_fail, _ms = _plus_same_face_fail(
+        frames, expected_identity=expected_identity, matrices=matrices)
     return b2_fail, plus_fail
+
+
+def _plus_same_face_fail(
+    frames: Sequence[C1ConsumedFrame],
+    *,
+    expected_identity: str | None,
+    matrices: Mapping[str, np.ndarray],
+) -> tuple[str | None, float | None]:
+    """S2+: face changed only after PLUS_SAME_FACE_MIN_CONSECUTIVE bad frames in a row."""
+    run = 0
+    for fr in frames:
+        if fr.phase not in _CHALLENGE_PHASES:
+            continue
+        bad = same_face_fail_reason(
+            fr.embedding, expected_identity=expected_identity, matrices=matrices, for_b2=False
+        )
+        run = run + 1 if bad else 0
+        if run >= PLUS_SAME_FACE_MIN_CONSECUTIVE:
+            return bad, fr.elapsed_ms
+    return None, None
+
+
+def _plus_face_scale_fail(frames: Sequence[C1ConsumedFrame]) -> tuple[str | None, float | None]:
+    """S2+: deny when the face box grows > PLUS_FACE_SCALE_MAX x its start-of-step size."""
+    sized = [fr for fr in frames if fr.phase in _CHALLENGE_PHASES and fr.face_wh
+             and fr.face_wh[0] > 0 and fr.face_wh[1] > 0]
+    n0 = PLUS_FACE_SCALE_BASELINE_FRAMES
+    if len(sized) <= n0:
+        return None, None
+    w0 = float(np.median([fr.face_wh[0] for fr in sized[:n0]]))
+    h0 = float(np.median([fr.face_wh[1] for fr in sized[:n0]]))
+    for fr in sized[n0:]:
+        if max(fr.face_wh[0] / w0, fr.face_wh[1] / h0) > PLUS_FACE_SCALE_MAX:
+            return REASON_PLUS_FACE_SCALE, fr.elapsed_ms
+    return None, None
 
 
 def _first_same_face_fail_ms(
@@ -246,12 +284,8 @@ def _first_same_face_fail_ms(
     expected_identity: str | None,
     matrices: Mapping[str, np.ndarray],
 ) -> float | None:
-    for fr in frames:
-        if fr.phase in _CHALLENGE_PHASES and same_face_fail_reason(
-            fr.embedding, expected_identity=expected_identity, matrices=matrices, for_b2=False
-        ):
-            return fr.elapsed_ms
-    return None
+    return _plus_same_face_fail(
+        frames, expected_identity=expected_identity, matrices=matrices)[1]
 
 
 def verdict_from_step_frames(
@@ -293,10 +327,16 @@ def verdict_from_step_frames(
             timeout_ms=B2_STEP_TIMEOUT_MS,
             enforce_wrong=False,
         )
+    scale_fail, scale_ms = _plus_face_scale_fail(frames)
     if plus_face:
         out.verdict_plus = VERDICT_DENY
         out.verdict_plus_reason = f"challenge1_failed:{plus_face}"
         out.plus_first_fail_reason = plus_face
+    elif scale_fail:
+        out.verdict_plus = VERDICT_DENY
+        out.verdict_plus_reason = f"challenge1_failed:{scale_fail}"
+        out.plus_first_fail_reason = scale_fail
+        out.plus_first_fail_ms = scale_ms
     else:
         vp, vr, pfirst, pms = _gesture_verdict_plus(
             frames,
@@ -406,6 +446,7 @@ class C1OnlineVerdictTracker:
         self._baseline: PoseProxies | None = None
         self.plus_first_fail_reason = ""
         self.plus_first_fail_ms: float | None = None
+        self._plus_bad_run = 0
 
     def set_baseline(self, baseline: PoseProxies | None) -> None:
         self._baseline = baseline
@@ -417,6 +458,7 @@ class C1OnlineVerdictTracker:
         face_count: int,
         pose: PoseProxies | None,
         embedding: np.ndarray | None,
+        face_wh: tuple[float, float] | None = None,
     ) -> tuple[str | None, str | None]:
         """Returns (b2_abort_reason, plus_abort_reason) for non-shadow live abort."""
         elapsed_ms = max(0.0, (self._clock() - self._t0) * 1000.0)
@@ -430,6 +472,7 @@ class C1OnlineVerdictTracker:
             baseline=self._baseline,
             pose=pose,
             embedding=embedding,
+            face_wh=face_wh,
         )
         self._frames.append(fr)
         shared = _shared_challenge_fail([fr])
@@ -437,25 +480,33 @@ class C1OnlineVerdictTracker:
         if shared:
             b2_abort = plus_abort = f"challenge1_failed:{shared}"
             return b2_abort, plus_abort
-        if self._same_face:
-            b2_abort = same_face_fail_reason(
-                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=True
-            )
-            plus_abort = same_face_fail_reason(
-                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=False
-            )
-            if b2_abort:
-                b2_abort = f"challenge1_failed:{b2_abort}"
-            if plus_abort:
-                plus_abort = f"challenge1_failed:{plus_abort}"
-            if b2_abort or plus_abort:
-                return b2_abort, plus_abort
+        # 12-14: S2+ rules (wrong direction, face scale) are tracked on every frame, also
+        # when the same-face check fails on it (before, an early return skipped them).
         if phase in _CHALLENGE_PHASES:
             self._track_plus_only(fr)
+        if self._same_face:
+            b2 = same_face_fail_reason(
+                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=True
+            )
+            pl = same_face_fail_reason(
+                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=False
+            )
+            self._plus_bad_run = self._plus_bad_run + 1 if pl else 0
+            if b2:
+                b2_abort = f"challenge1_failed:{b2}"
+            if pl and self._plus_bad_run >= PLUS_SAME_FACE_MIN_CONSECUTIVE:
+                plus_abort = f"challenge1_failed:{pl}"
+            if b2_abort or plus_abort:
+                return b2_abort, plus_abort
         return None, None
 
     def _track_plus_only(self, fr: C1ConsumedFrame) -> None:
         if self.plus_first_fail_reason:
+            return
+        scale, scale_ms = _plus_face_scale_fail(self._frames)
+        if scale:
+            self.plus_first_fail_reason = scale
+            self.plus_first_fail_ms = scale_ms
             return
         thr = PoseThresholds(step_timeout_ms=PLUS_STEP_TIMEOUT_MS)
         if fr.baseline is None or fr.pose is None:
@@ -514,11 +565,15 @@ class C1OnlineVerdictTracker:
                 out.verdict_b2_reason = "challenge1_failed:timeout"
             else:
                 out.verdict_b2, out.verdict_b2_reason = VERDICT_ACCEPT, "challenge1_b2_ok"
-            if plus_face:
+            face_ms = (_first_same_face_fail_ms(self._frames, self._expected, self._matrices)
+                       if plus_face else None)
+            tracker_first = (self.plus_first_fail_reason and (
+                face_ms is None or (self.plus_first_fail_ms is not None
+                                    and self.plus_first_fail_ms < face_ms)))
+            if plus_face and not tracker_first:
                 out.verdict_plus_reason = f"challenge1_failed:{plus_face}"
                 out.plus_first_fail_reason = plus_face
-                out.plus_first_fail_ms = _first_same_face_fail_ms(
-                    self._frames, self._expected, self._matrices)
+                out.plus_first_fail_ms = face_ms
             elif self.plus_first_fail_reason:
                 out.verdict_plus_reason = f"challenge1_failed:{self.plus_first_fail_reason}"
                 out.plus_first_fail_reason = self.plus_first_fail_reason

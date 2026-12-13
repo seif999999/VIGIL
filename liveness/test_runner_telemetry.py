@@ -193,3 +193,23 @@ class PassiveRunnerTelemetryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoDuplicateSessionRow1214Tests(unittest.TestCase):
+    """12-14: reset path flushed INCOMPLETE then tele.abandon() wrote the row again."""
+
+    def test_telemetry_skips_row_already_written(self):
+        from types import SimpleNamespace
+        from attempt_telemetry import AttemptTelemetry
+        writes = []
+        logger = SimpleNamespace(write_attempt=lambda *a, **k: writes.append(k))
+        att = SimpleNamespace(defer_session_jsonl=False, session_logger=logger,
+                              session_id="s1", session_row_written_for="s1",
+                              identity=None, timeout_count=0, c1_step_results=None)
+        tele = AttemptTelemetry.__new__(AttemptTelemetry)
+        tele._clock = lambda: 0.0; tele._t0 = 0.0; tele.mode = "random"; tele.retries = 0
+        tele._write_session_jsonl(att, "INCOMPLETE", "key_reset", 1.0)
+        self.assertEqual(writes, [])
+        att.session_row_written_for = "older"
+        tele._write_session_jsonl(att, "INCOMPLETE", "key_reset", 1.0)
+        self.assertEqual(len(writes), 1)

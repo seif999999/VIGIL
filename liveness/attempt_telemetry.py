@@ -303,6 +303,9 @@ class AttemptTelemetry:
     ) -> None:
         if getattr(attempt, "defer_session_jsonl", False):
             return
+        sid = str(getattr(attempt, "session_id", "") or "")
+        if sid and getattr(attempt, "session_row_written_for", "") == sid:
+            return  # 12-14: row already flushed by the runner (reset path); no duplicate
         logger = getattr(attempt, "session_logger", None)
         if logger is None:
             return

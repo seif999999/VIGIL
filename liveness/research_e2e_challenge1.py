@@ -567,6 +567,11 @@ def run_research_challenge1_interactive(
                 face_count=det.face_count,
                 pose=pose_now,
                 embedding=emb_now,
+                face_wh=(
+                    (float(det.faces[0].x2 - det.faces[0].x1),
+                     float(det.faces[0].y2 - det.faces[0].y1))
+                    if det.face_count == 1 and det.faces else None
+                ),
             )
             if rs.shadow:
                 # 12-13 Seif: shadow records the full turn for offline replay. Same-face
