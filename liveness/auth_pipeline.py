@@ -61,22 +61,24 @@ class FriendAuthPipeline:
         fasnet: FasNetLiveness | None = None,
         facenet: FaceNetIdentity | None = None,
         fasnet_policy: FasNetConfidencePolicy | None = None,
+        enable_fasnet: bool = True,
     ) -> None:
         self.face_detector = face_detector
         self.enrollment_path = enrollment_path or DEFAULT_ENROLLMENT_PATH
         self.match_threshold = match_threshold
-        self.fasnet = fasnet or FasNetLiveness()
+        self.fasnet = (fasnet or FasNetLiveness()) if enable_fasnet else None
         self.facenet = facenet or FaceNetIdentity()
         self.fasnet_policy = fasnet_policy or default_shadow_policy()
         self._enrollments: dict[str, Any] | None = None
         self._enrollment_index: dict[str, Any] | None = None
 
     def warm_up(self) -> dict[str, float | None]:
-        self.fasnet.warm_up()
+        if self.fasnet is not None:
+            self.fasnet.warm_up()
         self.facenet.warm_up()
         self.reload_enrollments()
         return {
-            "fasnet_init_ms": self.fasnet.init_ms,
+            "fasnet_init_ms": self.fasnet.init_ms if self.fasnet is not None else None,
             "facenet_init_ms": self.facenet.init_ms,
         }
 
@@ -113,7 +115,7 @@ class FriendAuthPipeline:
         fasnet_v1se_ms: float | None = None
         fasnet_preprocess_ms: float | None = None
 
-        if det.decision.value == "FACE_OK" and det.face_count == 1:
+        if self.fasnet is not None and det.decision.value == "FACE_OK" and det.face_count == 1:
             face = det.faces[0]
             fasnet_result = self.fasnet.analyze_full_frame(frame_bgr, face.bbox)
             fasnet_ms = fasnet_result.inference_ms

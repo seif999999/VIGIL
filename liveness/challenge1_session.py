@@ -60,6 +60,8 @@ class Challenge1FailReason(str, enum.Enum):
     LIVENESS_ERROR = "LIVENESS_ERROR"
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
     CANCELLED = "CANCELLED"
+    B2_FACE_CHANGED = "B2_FACE_CHANGED"
+    PLUS_FACE_CHANGED = "PLUS_FACE_CHANGED"
 
 
 ALL_DIRECTIONS: tuple[HeadDirection, ...] = (
@@ -97,9 +99,15 @@ class Challenge1Config:
     max_frame_age_ms: float = 500.0
     # After gesture: need this many consecutive successful re-eval frames
     reeval_passes_needed: int = 1
+    # When False (research path), the turned-head re-eval frame is NOT used to
+    # judge identity (gallery is frontal-only); identity is judged later in the
+    # frontal post-recenter window. SPOOF/NO_FACE/MULTIPLE_FACES still fail.
+    reeval_identity_decisive: bool = True
     # When True (production default), step timeout starts at INSTRUCT.
     # Research E2E sets False so TTS can finish before the move window opens.
     start_timer_on_instruct: bool = True
+    # B2 paper baseline: no immediate fail on opposite / cross-axis motion (A15/A16).
+    fail_on_wrong_direction: bool = True
 
 
 @dataclass
@@ -327,7 +335,7 @@ class Challenge1Session:
                 self._step.direction, d_yaw, d_pitch, thr
             )
             self._last_progress = max(0.0, progress)
-            if wrong:
+            if wrong and self.config.fail_on_wrong_direction:
                 self._fail(Challenge1FailReason.WRONG_DIRECTION)
                 return self.phase
             if progress >= 0.35:
@@ -416,44 +424,50 @@ class Challenge1Session:
                 )
             )
 
-        if identity is None or identity.error:
-            self._fail(Challenge1FailReason.IDENTITY_ERROR)
-            return self._finalize_failed(base_outcome)
-        if not identity.recognized:
-            self._fail(Challenge1FailReason.UNKNOWN_IDENTITY)
-            return self._finalize_failed(
-                AuthOutcome(
-                    AuthDecision.DENY,
-                    "challenge1_unknown_identity",
-                    face_count,
-                    auth_liveness.value,
-                    False,
-                    identity.best_identity_candidate,
-                    challenge_1_required=False,
-                    challenge_1_status="FAILED_UNKNOWN_IDENTITY",
+        if self.config.reeval_identity_decisive:
+            if identity is None or identity.error:
+                self._fail(Challenge1FailReason.IDENTITY_ERROR)
+                return self._finalize_failed(base_outcome)
+            if not identity.recognized:
+                self._fail(Challenge1FailReason.UNKNOWN_IDENTITY)
+                return self._finalize_failed(
+                    AuthOutcome(
+                        AuthDecision.DENY,
+                        "challenge1_unknown_identity",
+                        face_count,
+                        auth_liveness.value,
+                        False,
+                        identity.best_identity_candidate,
+                        challenge_1_required=False,
+                        challenge_1_status="FAILED_UNKNOWN_IDENTITY",
+                    )
                 )
-            )
+
+            if (
+                self.expected_identity
+                and identity.identity
+                and identity.identity != self.expected_identity
+            ):
+                self._fail(Challenge1FailReason.UNKNOWN_IDENTITY)
+                return self._finalize_failed(
+                    AuthOutcome(
+                        AuthDecision.DENY,
+                        "challenge1_identity_mismatch",
+                        face_count,
+                        auth_liveness.value,
+                        False,
+                        identity.best_identity_candidate,
+                        challenge_1_required=False,
+                        challenge_1_status="FAILED_IDENTITY_MISMATCH",
+                    )
+                )
 
         if (
-            self.expected_identity
-            and identity.identity
-            and identity.identity != self.expected_identity
+            self.config.reeval_identity_decisive
+            and auth_liveness == FasNetLivenessState.REAL
+            and identity is not None
+            and identity.recognized
         ):
-            self._fail(Challenge1FailReason.UNKNOWN_IDENTITY)
-            return self._finalize_failed(
-                AuthOutcome(
-                    AuthDecision.DENY,
-                    "challenge1_identity_mismatch",
-                    face_count,
-                    auth_liveness.value,
-                    False,
-                    identity.best_identity_candidate,
-                    challenge_1_required=False,
-                    challenge_1_status="FAILED_IDENTITY_MISMATCH",
-                )
-            )
-
-        if auth_liveness == FasNetLivenessState.REAL and identity.recognized:
             self._reeval_passes += 1
             if self._reeval_passes >= self.config.reeval_passes_needed:
                 self.phase = Challenge1Phase.SUCCEEDED
@@ -479,7 +493,7 @@ class Challenge1Session:
             face_count,
             auth_liveness.value,
             True,
-            identity.display_name or identity.identity,
+            (identity.display_name or identity.identity) if identity else None,
             challenge_1_required=False,
             challenge_1_status="PASSED_INSUFFICIENT_CHALLENGE_2_REQUIRED",
         )

@@ -94,6 +94,11 @@ class InterruptFlag:
         return self._event.is_set()
 
     @property
+    def stop_event(self) -> threading.Event:
+        """Shared cooperative stop (same backing event as ``is_set``)."""
+        return self._event
+
+    @property
     def last_signum(self) -> int | None:
         return self._last_signum
 

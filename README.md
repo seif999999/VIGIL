@@ -2,19 +2,20 @@
 
 Trusted-camera facial authentication research prototype.
 
-**Baseline branch:** `main` @ `eb7856bee44cb9ce8036b2e6644fe2ef70b63174`  
-**Experimental branch:** `friend-pipeline` — DeepFace FasNet + FaceNet identity on top of VIGIL HMAC/SCRFD.
+**Working branch (local):** `updated-implementation` — HMAC/SCRFD + ONNX FasNet + ONNX FaceNet-128.
 
 ## Pipeline
 
 ```
 Trusted capture → HMAC sign → HMAC verify → SCRFD (exactly one face)
-  → [experimental] DeepFace FasNet liveness
-  → [experimental] FaceNet-128 identity
+  → FasNet MiniFASNet ensemble (ONNX default; TF fallback)
+  → FaceNet-128 (same-weight ONNX default when exported; TF fallback)
   → ACCEPT only if REAL and recognized
 ```
 
 Legacy comparison path (unchanged): SCRFD → **anti-spoof-mn3** → provisional demo policy (not identity auth).
+
+**Reproducible ONNX setup:** see `liveness/SETUP_ONNX_AUTH.md` (model paths, FaceNet export, backend env vars).
 
 ## Modules
 
@@ -32,23 +33,39 @@ Legacy comparison path (unchanged): SCRFD → **anti-spoof-mn3** → provisional
    cd hmac
    python keygen.py
    ```
-2. Download models using `face_detection/models/MODEL_INFO.txt` and `liveness/models/MODEL_INFO.txt` (weights are gitignored).
-3. Friend-auth Python deps:
+2. Download SCRFD + mn3 weights (`face_detection/models/MODEL_INFO.txt`, `liveness/models/MODEL_INFO.txt`).
+3. Friend-auth Python deps (operational venv — **not** research `.venv_fsfm`):
    ```text
    cd liveness
    python -m venv .venv_auth
    .venv_auth\Scripts\pip install -r requirements-friend-auth.txt
    ```
-   DeepFace pulls FasNet / FaceNet weights into `~/.deepface/weights/` on first use.
+4. Export FaceNet ONNX once (same DeepFace weights):
+   ```text
+   .venv_auth\Scripts\python convert_facenet_to_onnx.py
+   ```
+   Output: `liveness/data/facenet_onnx/facenet128_deepface_vigil.onnx` (gitignored).  
+   FasNet ONNX + FaceNet H5 download into `~/.deepface/weights/` on first use.
 
-## Enroll (local JSON, gitignored)
+## Enroll
+
+**Production / HMAC path** (photo-based JSON, local only):
 
 ```text
 cd liveness
 .venv_auth\Scripts\python enroll_identity.py --identity <name> --camera 0 --count 5
 ```
 
-Enrollment file: `liveness/data/enrollments.json` (euclidean threshold **9.0**, status `UNVALIDATED_FRIEND_THRESHOLD`).
+File: `liveness/data/enrollments.json` (gitignored).
+
+**Research E2E + Webots demo** uses live enroll only — `liveness/data/identity_calibration/enrollments_live.json` (auto-loaded; press **E** in `live_research_e2e_auth.py`). Euclidean threshold **9.0** (`UNVALIDATED_FRIEND_THRESHOLD`).
+
+```text
+cd liveness
+.venv_auth\Scripts\python live_research_e2e_auth.py --camera 0 --webots-host 127.0.0.1 --webots-port 5020 --webots-preview --mode challenge --label REAL
+```
+
+See `webots/DEMO_WEBOTS.md`.
 
 ## LIVE integrated auth (HMAC)
 
@@ -87,15 +104,15 @@ python tests.py
 python integrated_visual_baseline_test.py
 
 cd ..\liveness
-python -m unittest test_decision_policy.py test_auth_decision.py test_friend_auth_gates.py
+.venv_auth\Scripts\python -m unittest test_auth_decision test_friend_auth_gates test_fasnet_onnx_parity test_facenet_onnx_parity test_fasnet_decision_policy test_challenge1 -q
 python face_count_gate_test.py
 python security_gate_test.py
 ```
 
-FasNet parity (same bbox vs DeepFace `extract_faces`):
+Confirm ONNX backends (expect `onnx onnx` when FaceNet export exists):
 
 ```text
-.venv_auth\Scripts\python parity_fasnet_check.py --image <bgr_frame.png>
+.venv_auth\Scripts\python -c "from facenet_backends import resolve_facenet_backend; from fasnet_liveness import resolve_fasnet_backend; print(resolve_facenet_backend(), resolve_fasnet_backend())"
 ```
 
 ## Security notes

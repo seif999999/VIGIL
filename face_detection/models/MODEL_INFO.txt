@@ -21,3 +21,12 @@ License note:
 
 SHA256 (det_2.5g.onnx):
   041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9
+
+Runtime requirement:
+  Only det_2.5g.onnx is loaded by face_detection/detector.py.
+  Other buffalo_m pack members (w600k_r50, 1k3d68, 2d106det, genderage) are
+  unused by VIGIL and may be omitted to save disk. Restore the full pack with
+  the InsightFace download command above if needed.
+
+Restore (PowerShell, from repo root, using friend-auth venv):
+  .\liveness\.venv_auth\Scripts\python -c "from insightface.utils.storage import download; download('models','buffalo_m', root=r'face_detection', force=True)"

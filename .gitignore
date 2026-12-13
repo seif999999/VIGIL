@@ -124,3 +124,6 @@ Desktop.ini
 *.temp
 tmp/
 temp/
+
+# --- Per-attempt auth logs (VIGIL research/Webots demo) ---
+attempt_logs/
