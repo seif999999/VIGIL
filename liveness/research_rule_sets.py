@@ -33,6 +33,9 @@ PLUS_SAME_FACE_MIN_CONSECUTIVE = 2
 # Rotated print grew the face box 1.38-1.60x during the turn; accepted genuine <= 1.07x.
 PLUS_FACE_SCALE_MAX = 1.15
 PLUS_FACE_SCALE_BASELINE_FRAMES = 3
+# Accepted prints stayed over the limit 4/6/49 frames in a row; genuine never > 2; a single
+# jittery detector box (seen on a file source) must not trip the rule.
+PLUS_FACE_SCALE_MIN_CONSECUTIVE = 3
 REASON_PLUS_FACE_SCALE = "plus_face_scale_jump"
 VERDICT_ACCEPT = "ACCEPT"
 VERDICT_DENY = "DENY"
@@ -273,8 +276,11 @@ def _plus_face_scale_fail(frames: Sequence[C1ConsumedFrame]) -> tuple[str | None
         return None, None
     w0 = float(np.median([fr.face_wh[0] for fr in sized[:n0]]))
     h0 = float(np.median([fr.face_wh[1] for fr in sized[:n0]]))
+    run = 0
     for fr in sized[n0:]:
-        if max(fr.face_wh[0] / w0, fr.face_wh[1] / h0) > PLUS_FACE_SCALE_MAX:
+        over = max(fr.face_wh[0] / w0, fr.face_wh[1] / h0) > PLUS_FACE_SCALE_MAX
+        run = run + 1 if over else 0
+        if run >= PLUS_FACE_SCALE_MIN_CONSECUTIVE:
             return REASON_PLUS_FACE_SCALE, fr.elapsed_ms
     return None, None
 

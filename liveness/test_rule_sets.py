@@ -315,6 +315,12 @@ class PlusRules1214Tests(unittest.TestCase):
         self.assertIn(REASON_PLUS_FACE_SCALE, v.verdict_plus_reason)
         self.assertNotIn("scale", v.verdict_b2_reason)
 
+    def test_face_scale_single_jitter_frames_not_flagged(self):
+        fr = self._frames()
+        fr[5].face_wh = (150.0, 180.0); fr[6].face_wh = (150.0, 180.0)  # 2 frames only
+        v = verdict_from_step_frames(fr, expected_identity="alice", matrices=_gallery())
+        self.assertNotIn("scale", v.verdict_plus_reason)
+
     def test_face_scale_within_limit_not_flagged(self):
         fr = self._frames()
         for f in fr[5:]:
@@ -335,7 +341,7 @@ class PlusRules1214Tests(unittest.TestCase):
         from research_rule_sets import REASON_PLUS_FACE_SCALE
         tr, t = self._tracker()
         a = np.zeros(128); a[0] = 1.0
-        for i, wh in enumerate([(100, 120)] * 3 + [(100, 120), (140, 170), (140, 170)]):
+        for i, wh in enumerate([(100, 120)] * 3 + [(100, 120), (140, 170), (140, 170), (140, 170)]):
             t[0] = (i + 1) * 0.3
             tr.observe(phase="WAIT_MOVE", face_count=1, pose=_pose(0.14), embedding=a,
                        face_wh=wh)
