@@ -61,9 +61,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.scenario == "enroll":
         print("\n=== ENROLL: press E in the window, then Q when done ===\n")
-        return subprocess.call(
-            [sys.executable, str(RUNNER), "--mode", "passive", *extra], cwd=HERE
-        )
+        enroll_mode = "random_voice"
+        forwarded: list[str] = []
+        idx = 0
+        while idx < len(extra):
+            token = extra[idx]
+            if token == "--mode" and idx + 1 < len(extra):
+                enroll_mode = extra[idx + 1]
+                idx += 2
+                continue
+            forwarded.append(token)
+            idx += 1
+        cmd = [
+            sys.executable,
+            str(RUNNER),
+            "--mode",
+            enroll_mode,
+            "--enrollment-only",
+            *forwarded,
+        ]
+        return subprocess.call(cmd, cwd=HERE)
 
     for i, mode in enumerate(MODES, 1):
         print(

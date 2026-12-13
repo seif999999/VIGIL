@@ -1,7 +1,6 @@
 import contextlib
 import io
 from pathlib import Path
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -24,17 +23,19 @@ class PreflightTests(unittest.TestCase):
             self.assertIn('10x8', preflight.check_camera(0))
         self.assertEqual(camera.release.call_count, 2)
 
-    def test_mic_requires_two_seconds_of_nonzero_samples(self):
-        stream = Mock()
-        stream.read.return_value = (np.zeros((32000, 1)), False)
-        manager = contextlib.nullcontext(stream)
-        fake_audio = SimpleNamespace(InputStream=Mock(return_value=manager))
-        with patch.dict(sys.modules, sounddevice=fake_audio):
+    def test_mic_requires_timestamped_audio_and_nonzero_rms(self):
+        with patch.object(preflight, "AudioRecorder") as factory:
+            recorder = factory.return_value
+            recorder.error = 'Microphone 7 returned invalid ADC timestamp 0.0'
+            with self.assertRaisesRegex(RuntimeError, 'invalid ADC timestamp'):
+                preflight.check_mic(7)
+            recorder.stop.assert_called_once()
+            recorder.error = ''
+            recorder.samples.return_value = (np.zeros(32000), None)
             with self.assertRaisesRegex(RuntimeError, 'no usable signal'):
                 preflight.check_mic(7)
-            stream.read.return_value = (np.full((32000, 1), 328, dtype=np.int16), False)
-            self.assertIn('0.010010', preflight.check_mic(7))
-        fake_audio.InputStream.assert_called_with(device=7, samplerate=16000, channels=1, dtype='int16')
+            recorder.samples.return_value = (np.full(32000, .01), None)
+            self.assertIn('0.010000', preflight.check_mic(7))
 
     def test_cuda_warmup_also_runs_speaker(self):
         engine = Mock()

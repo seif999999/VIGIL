@@ -154,6 +154,7 @@ class EmptyLiveGalleryStartupTests(unittest.TestCase):
             patch.object(mod, "frame_is_usable", return_value=True),
             patch.object(mod, "ResearchDisplayLoop", _StubDisplayLoop),
         ):
+            args.pad_backend = 'fasnet'  # legacy fake-model runner path
             code = mod.run_session(args, interrupt)
         self.assertEqual(code, 0)
 

@@ -237,17 +237,19 @@ class AttemptLoggerTests(unittest.TestCase):
 
     def test_columns_match_spec(self) -> None:
         self.assertEqual(
-            COLUMNS[:21],
+            COLUMNS[:22],
             (
                 "timestamp", "attempt_id", "mode", "c1_steps", "final_decision",
                 "deny_kind", "reason", "windows", "pad_state", "pad_median",
                 "identity_state", "matched_id", "decision_L2", "c1_sequence",
                 "c1_result", "retries", "duration_s", "webots_connected",
-                "scenario_label", "pre_c1_pad_median", "post_c1_pad_median",
+                "scenario_label", "pre_c1_pad_median", "pre_c1_hard_deny_reason",
+                "post_c1_pad_median",
             ),
         )
         from c2_voice import C2_LOG_DEFAULTS
-        self.assertEqual(set(COLUMNS[21:]), {'c1_trigger_reasons', 'c2_trigger_reasons', *C2_LOG_DEFAULTS})
+        self.assertEqual(set(COLUMNS[22:]), {'c1_trigger_reasons', 'c2_trigger_reasons', 'pad_backend',
+                                                 'pad_hypoc_median', 'pad_hypoc_threshold', *C2_LOG_DEFAULTS})
         self.assertEqual(len(COLUMNS), len(set(COLUMNS)))
 
     def test_creates_dir_and_fills_timestamp(self) -> None:

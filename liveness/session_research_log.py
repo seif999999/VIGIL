@@ -15,9 +15,14 @@ from typing import Any, Sequence
 from attempt_logger import utc_now_iso
 from challenge1_pose import HeadDirection
 
+INJECTION_TYPES: tuple[str, ...] = (
+    "inject_genuine_replay", "inject_deepfake", "inject_faceswap", "inject_lipsync",
+)
+
 ATTACK_TYPES: tuple[str, ...] = (
     "none",
     "print",
+    "moving_print",
     "replay",
     "phone",
     "mask",
@@ -25,12 +30,20 @@ ATTACK_TYPES: tuple[str, ...] = (
     "other",
     "photo_live_reader",
     "replay_voice",
+    "head_turn_replay",
+    "deepfake_screen",
+    "control_wrong_direction",
+    "control_wrong_sentence",
+    "control_other_reader",
+    "control_replay_voice_live_face",
 )
+ATTACK_TYPES += INJECTION_TYPES
 INTERACTION_MODES: tuple[str, ...] = ("generic", "personalised")
 
 REASON_STALE_C1 = "stale_challenge_response"
 
 SESSION_RECORD_KEYS: tuple[str, ...] = (
+    "pad_backend", "pad_hypoc_median", "pad_hypoc_threshold",
     "session_id",
     "attempt_id",
     "start_utc",
@@ -49,6 +62,7 @@ SESSION_RECORD_KEYS: tuple[str, ...] = (
     "time_to_decision_ms",
     "c1_ms",
     "pre_c1_pad_median",
+    "pre_c1_hard_deny_reason",
     "post_c1_pad_median",
     "identity_median_l2",
     "matched_id",
@@ -56,6 +70,9 @@ SESSION_RECORD_KEYS: tuple[str, ...] = (
     "labels",
     "c1_trigger_reasons",
     "c2_trigger_reasons",
+    "record_path",
+    "input_source",
+    "c2_forced_sentence_id",
 )
 
 from c2_voice import C2_LOG_DEFAULTS
@@ -108,6 +125,8 @@ def validate_interaction_mode(value: str | None) -> str:
 
 def add_session_research_cli_args(parser: Any) -> None:
     """Register interaction + study labels (logging only)."""
+
+    parser.add_argument("--condition", default="", help="LOG ONLY: free-text study condition")
 
     def _attack(v: str) -> str:
         try:
@@ -171,6 +190,7 @@ class SessionResearchLabels:
     lighting: str = ""
     distance: str = ""
     occlusion: str = ""
+    condition: str = ""
 
 
 def labels_from_args(args: Any) -> SessionResearchLabels:
@@ -182,6 +202,7 @@ def labels_from_args(args: Any) -> SessionResearchLabels:
         lighting=str(getattr(args, "lighting", "") or ""),
         distance=str(getattr(args, "distance", "") or ""),
         occlusion=str(getattr(args, "occlusion", "") or ""),
+        condition=str(getattr(args, "condition", "") or ""),
     )
 
 
@@ -253,6 +274,9 @@ def build_session_attempt_record(
         "time_to_decision_ms": _round(getattr(attempt, "time_to_decision_ms", None), 1),
         "c1_ms": _round(getattr(attempt, "c1_ms", None), 1),
         "pre_c1_pad_median": _round(getattr(attempt, "pre_c1_pad_median", None), 4),
+        "pre_c1_hard_deny_reason": str(
+            getattr(attempt, "pre_c1_hard_deny_reason", None) or ""
+        ),
         "post_c1_pad_median": (
             _round(getattr(attempt, "pad_median", None), 4)
             if getattr(attempt, "post_challenge1", False)
@@ -262,11 +286,60 @@ def build_session_attempt_record(
         "matched_id": str(getattr(ident, "best_identity", None) or ""),
         "reset_events": list(getattr(attempt, "session_reset_events", []) or []),
         "labels": asdict(labels),
+        "record_path": str(getattr(attempt, "record_path", "") or ""),
+        "input_source": str(getattr(attempt, "input_source", "") or ""),
         "c1_trigger_reasons": list(getattr(attempt, "c1_trigger_reasons", []) or []),
         "c2_trigger_reasons": list(getattr(attempt, "c2_trigger_reasons", []) or []),
     }
+    if getattr(attempt, 'audio_input_source', None):
+        rec['audio_input_source'] = dict(attempt.audio_input_source)
+    auth_mode = str(getattr(attempt, "auth_mode", ""))
+    verdictish = (
+        "verdict_b2",
+        "verdict_b2_reason",
+        "verdict_b3",
+        "verdict_b3_reason",
+        "verdict_plus",
+        "verdict_plus_reason",
+        "plus_first_fail_reason",
+        "plus_first_fail_ms",
+    )
+    rules_compare = (
+        auth_mode in ("random", "random_voice", "voice_only")
+        and (
+            getattr(attempt, "rules_shadow", False)
+            or getattr(attempt, "rules_set", "plus") != "plus"
+            or any(getattr(attempt, key, None) not in (None, "", []) for key in verdictish)
+        )
+    )
+    if rules_compare:
+        rule_keys: tuple[str, ...] = ("rules_set", "rules_shadow")
+        if auth_mode == "random":
+            rule_keys += (
+                "verdict_b2",
+                "verdict_b2_reason",
+                "verdict_plus",
+                "verdict_plus_reason",
+            )
+        elif auth_mode in ("random_voice", "voice_only"):
+            rule_keys += (
+                "verdict_b3",
+                "verdict_b3_reason",
+                "verdict_plus",
+                "verdict_plus_reason",
+            )
+        rule_keys += ("plus_first_fail_reason", "plus_first_fail_ms")
+        for key in rule_keys:
+            val = getattr(attempt, key, None)
+            if val not in (None, "", []):
+                rec[key] = val
+    rec.update(pad_backend=getattr(attempt, "pad_backend", "fasnet"),
+               pad_hypoc_median=getattr(attempt, "pad_median", None) if getattr(attempt, "pad_backend", "fasnet") == "hypoc" else None,
+               pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None))
     rec.update(C2_LOG_DEFAULTS)
     rec.update(getattr(attempt, "c2_fields", {}) or {})
+    forced_sid = getattr(attempt, "c2_forced_sentence_id", None)
+    rec["c2_forced_sentence_id"] = forced_sid if forced_sid not in (None, "") else ""
     return rec
 
 

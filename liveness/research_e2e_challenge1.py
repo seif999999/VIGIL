@@ -15,7 +15,7 @@ from __future__ import annotations
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import cv2
@@ -57,6 +57,26 @@ RESEARCH_C1_DIRECTIONS: tuple[HeadDirection, ...] = (
 
 
 @dataclass
+class C1RuleSetRunConfig:
+    """Optional S2 B2/S2+ dual verdict wiring (--mode random only)."""
+
+    rules: str = "plus"
+    shadow: bool = False
+    same_face_enabled: bool = True
+    expected_identity: str | None = None
+    enrollment_index: dict | None = None
+    enrollments: dict | None = None
+    onnx_fwd: object | None = None
+
+
+def _shadow_live_abort_reason(reason: str | None) -> str | None:
+    """Shadow: drop same-face aborts (denied at finalize); keep shared capture aborts."""
+    if reason and "face_changed" in reason.lower():
+        return None
+    return reason
+
+
+@dataclass
 class ResearchChallenge1Run:
     """C1 interactive run with attempt session binding (research E2E)."""
 
@@ -64,6 +84,7 @@ class ResearchChallenge1Run:
     result: Challenge1Result
     step_results: list[dict[str, object]]
     wall_ms: float
+    dual_verdict: object | None = None
 
     @property
     def succeeded_gesture(self) -> bool:
@@ -109,6 +130,8 @@ class ResearchChallenge1Timing:
 
 def research_challenge1_config(
     timing: ResearchChallenge1Timing | None = None,
+    *,
+    fail_on_wrong_direction: bool = True,
 ) -> Challenge1Config:
     t = timing or ResearchChallenge1Timing()
     return Challenge1Config(
@@ -119,6 +142,7 @@ def research_challenge1_config(
         baseline_ms=t.baseline_ms,
         start_timer_on_instruct=False,  # arm move timer only after TTS
         reeval_identity_decisive=False,  # no identity judgement on turned head
+        fail_on_wrong_direction=bool(fail_on_wrong_direction),
     )
 
 
@@ -241,6 +265,8 @@ def run_research_challenge1_interactive(
     instructions: tuple[HeadDirection, ...] | None = None,
     binding_session_id: str = "",
     on_step_done: Callable[[dict[str, object]], None] | None = None,
+    record_observer: Any | None = None,
+    rule_set: C1RuleSetRunConfig | None = None,
 ) -> ResearchChallenge1Run:
     """
     1- or 2-step ordered Challenge 1 for research E2E.
@@ -253,7 +279,15 @@ def run_research_challenge1_interactive(
     """
     t_wall0 = clock()
     timing = timing or ResearchChallenge1Timing()
-    config = research_challenge1_config(timing)
+    rs = rule_set
+    fail_wrong = True
+    if rs is not None:
+        from research_rule_sets import B2_STEP_TIMEOUT_MS
+
+        if rs.rules == "baseline" and not rs.shadow:
+            timing = replace(timing, step_timeout_ms=B2_STEP_TIMEOUT_MS)
+        fail_wrong = not (rs.rules == "baseline" or rs.shadow)
+    config = research_challenge1_config(timing, fail_on_wrong_direction=fail_wrong)
     step_results: list[dict[str, object]] = []
     step_started: dict[int, float] = {}
     last_step_i = -1
@@ -279,6 +313,47 @@ def run_research_challenge1_interactive(
     inter_step_pause_started: float | None = None
     inter_step_deadline: float | None = None
     inter_step_step_i: int | None = None
+    verdict_tracker: Any | None = None
+    step_timer_t0: float | None = None
+
+    def _embed_turned(frame: np.ndarray, landmarks: Any) -> Any:
+        if rs is None or rs.onnx_fwd is None:
+            return None
+        try:
+            from research_facenet_scrfd_align import embed_with_scrfd_align
+            from c1_continuity_diag import DIAG_MAX_ABS_YAW
+
+            emb, _a, _ms, err = embed_with_scrfd_align(
+                frame,
+                landmarks,
+                onnx_fwd=rs.onnx_fwd,
+                max_abs_yaw=DIAG_MAX_ABS_YAW,
+            )
+            if emb is None or err:
+                return None
+            return np.asarray(emb, dtype=np.float64).reshape(-1)
+        except Exception:
+            return None
+
+    def _fail_from_tracker_reason(reason: str | None) -> None:
+        from challenge1_session import Challenge1FailReason
+
+        if not reason or session.done:
+            return
+        low = reason.lower()
+        if "multiple_faces" in low:
+            enum = Challenge1FailReason.MULTIPLE_FACES
+        elif "face_lost" in low:
+            enum = Challenge1FailReason.FACE_LOST
+        elif "b2_face_changed" in low:
+            enum = Challenge1FailReason.B2_FACE_CHANGED
+        elif "plus_face_changed" in low:
+            enum = Challenge1FailReason.PLUS_FACE_CHANGED
+        else:
+            return
+        session.phase = Challenge1Phase.FAILED
+        session.fail_reason = enum
+        session.movement_verified = False
 
     def _inter_step_active() -> bool:
         return inter_step_mode is not None
@@ -417,6 +492,10 @@ def run_research_challenge1_interactive(
             continuity_probe.observe(
                 frame, det, phase=session.phase.value, yaw=yaw_now
             )
+        if record_observer is not None:
+            from research_recording import observer_call
+            observer_call(record_observer, 'detection', det, yaw=yaw_now,
+                          pitch=pose.pitch if yaw_now is not None else None)
 
         if _inter_step_active() and session.phase == Challenge1Phase.PASSED_STEP:
             if inter_step_mode == "recenter":
@@ -465,6 +544,42 @@ def run_research_challenge1_interactive(
             camera_ok=True,
         )
 
+        if (
+            rs is not None
+            and verdict_tracker is not None
+            and session.phase.value in ("INSTRUCT", "WAIT_MOVE", "HOLD")
+        ):
+            pose_now = (
+                pose_from_landmarks(np.asarray(lm, dtype=np.float64))
+                if lm is not None
+                else None
+            )
+            emb_now = (
+                _embed_turned(frame, lm)
+                if det.face_count == 1 and lm is not None
+                else None
+            )
+            # 12-11 review: step baseline may be locked after the tracker was built;
+            # keep the tracker on the session's current step baseline.
+            verdict_tracker.set_baseline(session._step.baseline)  # noqa: SLF001
+            b2_abort, plus_abort = verdict_tracker.observe(
+                phase=session.phase.value,
+                face_count=det.face_count,
+                pose=pose_now,
+                embedding=emb_now,
+            )
+            if rs.shadow:
+                # 12-13 Seif: shadow records the full turn for offline replay. Same-face
+                # change is noted by the tracker and denied at finalize, not aborted live.
+                # Shared capture aborts (multiple faces / face lost) still stop the run.
+                _fail_from_tracker_reason(
+                    _shadow_live_abort_reason(b2_abort or plus_abort)
+                )
+            elif rs.rules == "baseline":
+                _fail_from_tracker_reason(b2_abort)
+            else:
+                _fail_from_tracker_reason(plus_abort)
+
         if phase == Challenge1Phase.INSTRUCT and spoken_for_step != session.hud().current_index:
             spoken_for_step = session.hud().current_index
             instr = session.instructions[session.hud().current_index]
@@ -511,6 +626,23 @@ def run_research_challenge1_interactive(
                 interruptible_sleep(timing.post_speech_pause_s, stop_ev)
             listen_mode = False
             session.on_instruction_spoken()
+            step_timer_t0 = clock()
+            if rs is not None:
+                from research_rule_sets import C1OnlineVerdictTracker, PLUS_SAME_FACE_EVERY_FRAME
+
+                verdict_tracker = C1OnlineVerdictTracker(
+                    direction=instr,
+                    expected_identity=rs.expected_identity,
+                    enrollment_index=rs.enrollment_index,
+                    enrollments=rs.enrollments,
+                    same_face_enabled=bool(rs.same_face_enabled) and PLUS_SAME_FACE_EVERY_FRAME,
+                    shadow=bool(rs.shadow),
+                    hold_ms=float(timing.hold_ms),
+                    step_timer_t0=step_timer_t0,
+                    clock=clock,
+                )
+                baseline_pose = session._step.baseline  # noqa: SLF001
+                verdict_tracker.set_baseline(baseline_pose)
             print(
                 f"[RESEARCH-C1] MOVE window open ({move_window_s:.0f}s) "
                 f"for {instr.value}"
@@ -518,6 +650,8 @@ def run_research_challenge1_interactive(
             continue
 
         if phase == Challenge1Phase.PASSED_STEP:
+            if verdict_tracker is not None:
+                verdict_tracker.mark_passed()
             done_i = session._step_i
             if done_i < len(instructions) and not any(
                 r.get("step_index") == done_i for r in step_results
@@ -539,10 +673,17 @@ def run_research_challenge1_interactive(
                 session.advance_after_step_pass()
                 spoken_for_step = -1
 
+        if session.phase == Challenge1Phase.REEVAL and getattr(pipeline, "fasnet", True) is None:
+            # Hyp-OC is asynchronous. Gesture is complete; the parent requires
+            # recentering and a fresh temporal PAD/identity window before ACCEPT.
+            break
         if session.phase == Challenge1Phase.REEVAL:
             # Diagnostic single-frame re-eval only; parent E2E still requires
             # fresh frozen 5s PAD + FaceNet before research ACCEPT.
             result = pipeline.process_verified_frame(frame)
+            if record_observer is not None:
+                observer_call(record_observer, 'models', dict(detection=result.detection,
+                              fasnet=result.fasnet, identity=result.identity))
             policy_ev = evaluate_fasnet_policy(result.fasnet, pipeline.fasnet_policy)
             session.submit_reeval(
                 auth_liveness=policy_ev.auth_liveness_state,
@@ -577,6 +718,10 @@ def run_research_challenge1_interactive(
             debug = not debug
 
     result = session.result()
+    if session.phase == Challenge1Phase.REEVAL and getattr(pipeline, "fasnet", True) is None:
+        from challenge1_session import Challenge1FailReason
+        result = replace(result, succeeded_gesture=True,
+                         fail_reason=Challenge1FailReason.INSUFFICIENT_EVIDENCE)
     if result.succeeded_gesture:
         for i, instr in enumerate(instructions):
             if not any(r.get("step_index") == i for r in step_results):
@@ -603,9 +748,16 @@ def run_research_challenge1_interactive(
         f"decision={result.outcome.decision.value if result.outcome else None} "
         f"reason={result.outcome.reason if result.outcome else None}"
     )
+    dual_verdict = None
+    if rs is not None and verdict_tracker is not None:
+        dual_verdict = verdict_tracker.finalize_with_session(
+            gesture_ok=bool(result.succeeded_gesture),
+            fail_reason=(result.fail_reason.value if result.fail_reason else ""),
+        )
     return ResearchChallenge1Run(
         binding_session_id=binding_session_id,
         result=result,
         step_results=step_results,
         wall_ms=wall_ms,
+        dual_verdict=dual_verdict,
     )

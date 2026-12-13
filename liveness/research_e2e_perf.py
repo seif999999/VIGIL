@@ -217,6 +217,10 @@ class LatestFrameReader:
         while not self._halted():
             ok, frame = self._cap.read()
             if not ok or frame is None:
+                if getattr(self._cap, "end_of_stream", False) is True:
+                    with self._lock:
+                        self._ok, self._frame = False, None
+                    return
                 if self._session_stop is not None and self._session_stop.wait(0.005):
                     break
                 time.sleep(0.005)
@@ -248,6 +252,8 @@ class LatestFrameReader:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         warned = False
         while not self._halted():
+            if getattr(self._cap, "end_of_stream", False) is True:
+                return False, None, after_seq
             if interrupt_check is not None and interrupt_check():
                 return False, None, after_seq
             with self._lock:

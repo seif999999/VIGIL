@@ -61,10 +61,44 @@ def hud_mode_display_label(auth_mode: str) -> str:
         return "RANDOM C1"
     if m == "random_voice":
         return "RANDOM C1 + VOICE"
+    if m == "voice_only":
+        return "VOICE ONLY"
     return "ACTIVE"
 
 
-def draw_c2_prompt(frame: np.ndarray, *, sentence: str, message: str, enrollment: bool = False) -> None:
+_SPEAK_NOW_CUE = 'Speak now'
+
+
+def _draw_speak_now_overlay(frame: np.ndarray, *, w: int, h: int) -> None:
+    """Large centered Speak now cue on the camera frame."""
+    import cv2
+
+    text = _SPEAK_NOW_CUE
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    side_margin = max(16, int(w * 0.06))
+    max_text_w = w - 2 * side_margin
+    thickness = max(2, int(round(h / 240.0)))
+    (_, ref_h), _ = cv2.getTextSize(text, font, 1.0, thickness)
+    scale = (h * 0.09 / ref_h) if ref_h > 0 else 1.0
+    unit_w = cv2.getTextSize(text, font, scale, thickness)[0][0]
+    if unit_w > max_text_w and unit_w > 0:
+        scale *= (max_text_w / unit_w) * 0.92
+    (text_w, text_h), baseline = cv2.getTextSize(text, font, scale, thickness)
+    x = (w - text_w) // 2
+    y = h // 2 + (text_h - baseline) // 2
+    origin = (x, y)
+    outline_thickness = thickness + max(3, int(round(scale * 4)))
+    cv2.putText(
+        frame, text, origin, font, scale, (0, 0, 0),
+        outline_thickness, cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame, text, origin, font, scale, (255, 255, 255), thickness, cv2.LINE_AA,
+    )
+
+
+def draw_c2_prompt(frame: np.ndarray, *, sentence: str, message: str, enrollment: bool = False,
+                   enrollment_progress: tuple[int, int] | None = None) -> None:
     """C2-only panel, using existing HUD colors/fonts; other screens unchanged."""
     import cv2
     h, w = frame.shape[:2]
@@ -73,8 +107,13 @@ def draw_c2_prompt(frame: np.ndarray, *, sentence: str, message: str, enrollment
     cv2.rectangle(overlay, (8, 8), (8 + panel_w, h - 8), HUD_PANEL, -1)
     cv2.addWeighted(overlay, .78, frame, .22, 0, frame)
     title = 'VOICE ENROLLMENT' if enrollment else 'CHALLENGE 2'
+    if enrollment and enrollment_progress:
+        current, total = enrollment_progress
+        title += f' {current}/{total}'
     cv2.putText(frame, title, (20, 44), cv2.FONT_HERSHEY_SIMPLEX, .65, HUD_CHALLENGE, 2, cv2.LINE_AA)
-    cv2.putText(frame, message, (20, 78), cv2.FONT_HERSHEY_SIMPLEX, .45, HUD_WHITE, 1, cv2.LINE_AA)
+    show_speak_now_overlay = message == _SPEAK_NOW_CUE
+    if not show_speak_now_overlay:
+        cv2.putText(frame, message, (20, 78), cv2.FONT_HERSHEY_SIMPLEX, .45, HUD_WHITE, 1, cv2.LINE_AA)
     lines, current = [], ''
     for word in sentence.split():
         candidate = (current + ' ' + word).strip()
@@ -88,6 +127,8 @@ def draw_c2_prompt(frame: np.ndarray, *, sentence: str, message: str, enrollment
     for i, line in enumerate(lines):
         cv2.putText(frame, line, (20, 120 + i * 28), cv2.FONT_HERSHEY_SIMPLEX,
                     .55, HUD_WHITE, 1, cv2.LINE_AA)
+    if show_speak_now_overlay:
+        _draw_speak_now_overlay(frame, w=w, h=h)
 
 
 def hud_real_person_label(
@@ -388,8 +429,12 @@ def draw_simple_hud_panel(
     model: SimpleHudModel,
     *,
     panel_w: int = 300,
+    rule_verdicts: tuple[tuple[str, str], ...] = (),
 ) -> None:
-    """Draw compact left panel on frame (mutates frame)."""
+    """Draw compact left panel on frame (mutates frame).
+
+    ``rule_verdicts``: shadow-mode (name, verdict) pairs, e.g. (("B2", "ACCEPT"), ("S2+", "DENY")).
+    """
     h, _w = frame.shape[:2]
     x0, y0 = 8, 8
     x1 = x0 + panel_w
@@ -431,5 +476,18 @@ def draw_simple_hud_panel(
     y = put(f"Live score: {model.live_score}", y, HUD_WHITE, 0.44, 1)
     y = put(f"Identity distance: {model.identity_distance}", y, HUD_WHITE, 0.44, 1)
     y = put(f"Time to decision: {model.time_to_decision_s}s", y, HUD_WHITE, 0.44, 1)
-    put(f"Mode: {model.mode_label}", y, HUD_WHITE, 0.44, 1)
+    y = put(f"Mode: {model.mode_label}", y, HUD_WHITE, 0.44, 1)
+    for name, verdict in rule_verdicts:
+        v = verdict or "..."
+        color = HUD_ACCEPT if v == "ACCEPT" else HUD_DENY if v == "DENY" else HUD_WHITE
+        y = put(f"{name}: {v}", y, color, 0.6, 2)
     put("Q/R  D=details", h - 18, HUD_WHITE, 0.38, 1)
+
+
+def pad_backend_hud_lines(backend, median, n, threshold, verdict):
+    if backend == 'hypoc':
+        value = f'{median:.3f}' if median is not None else '-'
+        return (f'PAD backend: hypoc  verdict={verdict}',
+                f'Hyp-OC median={value}  scores={n}',
+                f'Hyp-OC REAL >= {threshold:.3f}')
+    return ('PAD backend: fasnet',)

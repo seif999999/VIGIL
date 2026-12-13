@@ -14,34 +14,34 @@ ENROLLMENT = (
 CHALLENGES = (
     'The morning train was late because of the heavy rain.',
     'Please remember to close the windows before you leave.',
-    'Our team finished the project two days ahead of schedule.',
-    'The library opens at nine and closes at six.',
+    'We finished the work before everyone went home.',
+    'My brother cooked dinner in the kitchen last night.',
     'She bought fresh bread and cheese from the local market.',
-    'The weather forecast says tomorrow will be sunny and warm.',
-    'Students should submit their reports by the end of the week.',
+    'The old man was reading a long letter at home.',
+    'She opened the window and looked at the sky.',
     'He parked the car near the entrance of the building.',
     'The meeting was moved to the large room near the office.',
     'A cup of coffee helps me focus in the morning.',
-    'The museum has a new exhibition about ancient history.',
-    'Please turn off your phone during the presentation.',
-    'The children played football in the park after school.',
-    'We need more chairs for the guests in the hall.',
-    'The doctor advised him to walk for thirty minutes daily.',
-    'The new bridge connects both sides of the river.',
+    'The baby was sleeping in the small bed.',
+    'My father drinks tea with milk every morning.',
+    'The red car was parked under a big tree.',
+    'We watched a funny movie at home with the family.',
+    'The black cat jumped on the kitchen table.',
+    'He sent a message to his mother yesterday.',
     'I usually read the news before I start working.',
     'The airport was crowded at the start of the holiday.',
-    'Our friends planted orange trees in their garden.',
-    'The engineer checked every cable before starting the machine.',
+    'The water in the lake was very cold.',
+    'He checked the lights before he closed the shop.',
     'Fresh water is important for a healthy life.',
     'The concert will begin as soon as everyone is seated.',
-    'She sent the documents by email this afternoon.',
-    'The restaurant on the corner serves excellent soup.',
-    'Robots can help people with many daily tasks.',
-    'The professor explained the experiment step by step.',
+    'She left me a note on the table.',
+    'Many people were waiting at the train station.',
+    'The little girl was singing a happy song.',
+    'The teacher showed us how to fold the paper.',
     'Winter evenings are perfect for reading a good book.',
-    'The bus stops in front of the university every ten minutes.',
-    'Security cameras were installed at every entrance.',
-    'The results of the study will be published next month.',
+    'The young man was running in the park.',
+    'The front gate was open when we got home.',
+    'The cold wind was blowing over the city.',
 )
 
 
@@ -60,7 +60,7 @@ def normalize(text):
     return re.findall(r'[a-z]+', re.sub(r'\d+', number, text.lower()))
 
 
-def wer(reference, hypothesis):
+def word_errors(reference, hypothesis):
     ref, hyp = normalize(reference), normalize(hypothesis)
     if not ref:
         raise ValueError('Empty reference')
@@ -70,4 +70,8 @@ def wer(reference, hypothesis):
         for j, b in enumerate(hyp, 1):
             new.append(min(new[-1] + 1, row[j] + 1, row[j - 1] + (a != b)))
         row = new
-    return row[-1] / len(ref)
+    return row[-1]
+
+
+def wer(reference, hypothesis):
+    return word_errors(reference, hypothesis) / len(normalize(reference))

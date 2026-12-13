@@ -10,7 +10,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 | --- | --- | --- | --- | --- | --- |
 | 1 | Please look at the camera. | AttemptTelemetry.start (new attempt_id, once per attempt) | yes | yes | challenge, passive |
 | — | Please look at the camera. | PAD route decision=RETRY | yes | yes | challenge, passive |
-| — | I cannot see you clearly. Please look straight at the camera. | speak_instruction('Face the camera') during post-C1 or unsupported-pose recenter | yes | yes | challenge |
+| — | Good. Now look straight at the camera and stay still. | speak_instruction('Face the camera') during post-C1 or unsupported-pose recenter | yes | yes | challenge |
 | last | Access granted. Welcome. | Final ACCEPT (no name spoken) | yes | yes | challenge, passive |
 | last | Access denied. | Final DENY minimal (spoof, unknown, challenge fail, uncertain, generic) | yes | no | challenge, passive |
 | last | I cannot see a face, please look at the camera | Final DENY minimal (no_face or pad_n_valid==0) | yes | no | challenge, passive |
@@ -35,7 +35,7 @@ Generated from `robot_voice_catalog.py` (constants in `robot_voice.py`,
 3. PAD collection / routing (silent).
 4. On RETRY: Please look at the camera.
 5. On PAD UNCERTAIN or identity UNCERTAIN: Challenge 1 — Look left / Look right (per `--c1-steps`).
-6. Optional recenter: I cannot see you clearly…
+6. Optional recenter: Good. Now look straight at the camera…
 7. Final ACCEPT or DENY phrase (once per attempt).
 
 Passive mode skips step 5. Enrollment (E key) uses the enroll phrases only.

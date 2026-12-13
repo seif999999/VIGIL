@@ -31,7 +31,7 @@ from yanshee_http import speech_display_name
 PHRASE_ATTEMPT_START = "Please look at the camera."
 PHRASE_RETRY = "Please look at the camera."
 PHRASE_RECENTER = (
-    "I cannot see you clearly. Please look straight at the camera."
+    "Good. Now look straight at the camera and stay still."
 )
 PHRASE_ACCESS_DENIED = "Access denied."
 PHRASE_CANNOT_SEE = "I cannot see a face, please look at the camera"

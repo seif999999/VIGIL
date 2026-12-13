@@ -40,7 +40,7 @@ bind the same expected enrolled identity. C2 is research-only and uncalibrated.
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from facenet_identity import MATCH_THRESHOLD, MATCH_THRESHOLD_STATUS
@@ -482,6 +482,37 @@ REASON_PASSIVE_NO_FACE = "no_face"
 
 
 REASON_CASCADE_C1_REQUIRED = "cascade_c1_required_passive_cannot_accept"
+REASON_PRE_C1_HARD_DENY_C1 = "pre_c1_hard_deny_c1_required"
+REASON_VOICE_ONLY_REQUIRED = "voice_only_required_after_passive"
+REASON_PRE_C2_HARD_DENY_C2 = "pre_c2_hard_deny_c2_required"
+
+# Pre-C1 terminal denies that still run C1 in S2 ``random`` (face seen; not no_face).
+PRE_C1_HARD_DENY_REASONS: frozenset[str] = frozenset(
+    {"pad_spoof", "unknown_identity", "identity_unavailable"}
+)
+
+
+def apply_voice_only_route(route: E2ERoute, *, identity: IdentityWindowSummary) -> E2ERoute:
+    """Require voice on every surviving passive route, bound to its face candidate.
+
+    Like S2, a pre-voice hard deny (face seen) still runs C2 so the recording holds
+    voice evidence; the live caller keeps the final decision DENY (see
+    ``pre_c1_hard_deny_reason``)."""
+    if route.decision == E2EDecision.DENY and route.reason in PRE_C1_HARD_DENY_REASONS:
+        if not identity.best_identity:
+            return route
+        return replace(route, decision=E2EDecision.CHALLENGE2_REQUIRED,
+                       phase=E2EPhase.AWAITING_CHALLENGE2, reason=REASON_PRE_C2_HARD_DENY_C2,
+                       next_action="run_challenge2_voice")
+    if route.decision not in (E2EDecision.ACCEPT, E2EDecision.CHALLENGE1_REQUIRED):
+        return route
+    if not identity.best_identity:
+        return replace(route, decision=E2EDecision.DENY, phase=E2EPhase.DENY,
+                       reason="voice_only_missing_identity", identity_recognized=False,
+                       next_action="fail_closed_unknown_identity")
+    return replace(route, decision=E2EDecision.CHALLENGE2_REQUIRED,
+                   phase=E2EPhase.AWAITING_CHALLENGE2, reason=REASON_VOICE_ONLY_REQUIRED,
+                   next_action="run_challenge2_voice")
 
 
 def apply_random_cascade_route(route: E2ERoute, *, mode: str,
@@ -494,6 +525,12 @@ def apply_random_cascade_route(route: E2ERoute, *, mode: str,
     if not post_challenge1:
         if route.decision == E2EDecision.ACCEPT:
             return _require_challenge1(route, reason=REASON_CASCADE_C1_REQUIRED)
+        if (
+            mode == "random"
+            and route.decision == E2EDecision.DENY
+            and route.reason in PRE_C1_HARD_DENY_REASONS
+        ):
+            return _require_challenge1(route, reason=REASON_PRE_C1_HARD_DENY_C1)
         return route
     route = enforce_same_identity_after_c1(route, identity=identity,
                                           expected_identity=expected_identity,
@@ -542,6 +579,31 @@ def apply_always_challenge1_route(
     if route.reason != "joint_confident_real_and_match":
         return route
     return _require_challenge1(route, reason="always_c1_joint_confident_real_and_match")
+
+
+def apply_pre_c1_hard_deny_post_c1(
+    route: E2ERoute,
+    *,
+    mode: str,
+    pre_c1_hard_deny_reason: str | None,
+) -> E2ERoute:
+    """Post-C1: a pre-C1 hard deny cannot be overturned by a passing gesture/window."""
+    if mode != "random" or not pre_c1_hard_deny_reason:
+        return route
+    if route.decision in (
+        E2EDecision.RETRY,
+        E2EDecision.PENDING,
+        E2EDecision.CHALLENGE1_REQUIRED,
+        E2EDecision.CHALLENGE2_REQUIRED,
+    ):
+        return route
+    return replace(
+        route,
+        decision=E2EDecision.DENY,
+        phase=E2EPhase.DENY,
+        reason=f"pre_c1_{pre_c1_hard_deny_reason}",
+        next_action="fail_closed_pre_c1_hard_deny",
+    )
 
 
 def _require_challenge1(route: E2ERoute, *, reason: str) -> E2ERoute:

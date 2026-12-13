@@ -109,6 +109,7 @@ class AttemptRecord:
     webots_connected: bool | str = ""
     scenario_label: str = ""
     pre_c1_pad_median: float | str = ""
+    pre_c1_hard_deny_reason: str = ""
     post_c1_pad_median: float | str = ""
     c1_trigger_reasons: str = ""
     c2_trigger_reasons: str = ""
@@ -120,6 +121,11 @@ class AttemptRecord:
     c2_response_start_utc: str = ""
     c2_response_end_utc: str = ""
     c2_asr_text: str = ""
+    c2_word_errors: Any = ""
+    c2_pad_backend: str = "fasnet"
+    c2_pad_hypoc_median: Any = None
+    c2_pad_hypoc_n: int = 0
+    c2_pad_hypoc_threshold: Any = None
     c2_wer: Any = ""
     c2_speaker_score: Any = ""
     c2_speaker_best_other: Any = ""
@@ -140,6 +146,10 @@ class AttemptRecord:
     c2_decision: str = ""
     c2_availability: str = ""
     c2_threshold_status: str = ""
+    c2_mic: str = ""
+    pad_backend: str = "fasnet"
+    pad_hypoc_median: Any = None
+    pad_hypoc_threshold: Any = None
 
 
 COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(AttemptRecord))
@@ -245,6 +255,9 @@ def record_from_attempt(
         deny_kind=classify_deny_kind(fd, rs),
         reason=rs,
         windows="" if windows is None else int(windows),
+        pad_backend=getattr(attempt, "pad_backend", "fasnet"),
+        pad_hypoc_median=getattr(attempt, "pad_median", None) if getattr(attempt, "pad_backend", "fasnet") == "hypoc" else None,
+        pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None),
         pad_state=_pad_state_text(getattr(attempt, "pad_state", "")),
         pad_median=_round(getattr(attempt, "pad_median", None), 4),
         identity_state=_enum_value(getattr(ident, "state", None)),
@@ -257,6 +270,9 @@ def record_from_attempt(
         webots_connected=bool(webots_connected),
         scenario_label=scenario_label,
         pre_c1_pad_median=_round(getattr(attempt, "pre_c1_pad_median", None), 4),
+        pre_c1_hard_deny_reason=_none_to_blank(
+            getattr(attempt, "pre_c1_hard_deny_reason", None)
+        ),
         post_c1_pad_median=(
             _round(getattr(attempt, "pad_median", None), 4)
             if getattr(attempt, "post_challenge1", False)

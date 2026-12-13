@@ -7,6 +7,10 @@ from typing import Any
 
 
 def camera_mode(camera: Any) -> str | int:
+    if isinstance(camera, str) and camera.startswith("file:"):
+        if not camera[5:]:
+            raise ValueError("file: requires a video path or JPEG directory")
+        return camera
     if isinstance(camera, str) and camera.strip().lower() == "robot":
         return "robot"
     if camera == "robot":
@@ -31,6 +35,11 @@ def require_robot_ip(args: Namespace, *, context: str) -> str:
 def open_session_camera(args: Namespace) -> Any:
     """Return an OpenCV-compatible capture (webcam or ``YansheeRobotCapture``)."""
     mode = camera_mode(getattr(args, "camera", 0))
+    if isinstance(mode, str) and mode.startswith("file:"):
+        from injection_source import FileCapture
+
+        return FileCapture(mode[5:], loop=bool(getattr(args, "file_loop", False)),
+                           stop_event=getattr(args, "_session_stop", None))
     if mode == "robot":
         from yanshee_robot_camera import open_yanshee_robot_camera
 

@@ -950,11 +950,15 @@ class SessionLoopSmokeTests(unittest.TestCase):
             patch.object(mod, "frame_is_usable", return_value=True),
             patch.object(mod, "ResearchDisplayLoop", self._StubDisplayLoop),
         ):
+            args.pad_backend = getattr(self, 'pad_backend', 'fasnet')  # fake-model runner path
             code = mod.run_session(args, interrupt)
 
         self.assertEqual(code, 0)
         self.assertEqual(c1_started["n"], 0)  # no Challenge 1 on REAL+MATCH
-        self.assertGreaterEqual(fake_fasnet.analyze_full_frame.call_count, 5)
+        if args.pad_backend == 'hypoc':
+            fake_fasnet.analyze_full_frame.assert_not_called()
+        else:
+            self.assertGreaterEqual(fake_fasnet.analyze_full_frame.call_count, 5)
 
     def test_smoke_run_does_not_touch_default_sessions_jsonl(self) -> None:
         from datetime import datetime, timezone
@@ -1102,6 +1106,7 @@ class SessionLoopSmokeTests(unittest.TestCase):
             patch.object(FrozenPadWindowBuffer, "add", fast_window),
             patch.object(mod, "frame_is_usable", return_value=True),
         ):
+            args.pad_backend = getattr(self, 'pad_backend', 'fasnet')  # fake-model runner path
             code = mod.run_session(args, interrupt)
 
         self.assertEqual(code, 0)

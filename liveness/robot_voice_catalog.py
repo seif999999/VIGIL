@@ -186,7 +186,7 @@ def render_robot_voice_script_md() -> str:
             "3. PAD collection / routing (silent).",
             "4. On RETRY: Please look at the camera.",
             "5. On PAD UNCERTAIN or identity UNCERTAIN: Challenge 1 — Look left / Look right (per `--c1-steps`).",
-            "6. Optional recenter: I cannot see you clearly…",
+            "6. Optional recenter: Good. Now look straight at the camera…",
             "7. Final ACCEPT or DENY phrase (once per attempt).",
             "",
             "Passive mode skips step 5. Enrollment (E key) uses the enroll phrases only.",

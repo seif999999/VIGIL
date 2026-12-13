@@ -1,5 +1,6 @@
 """Check live C2 prerequisites without writing gallery or attempt logs."""
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import time
@@ -7,11 +8,12 @@ import time
 import cv2
 import numpy as np
 
-from c2_voice import ASSETS, RATE
+from c2_voice import ASSETS, CONFIG, RATE, AudioRecorder
 from c2_voice_runtime import C2VoiceRuntime
 from challenge1_tts import _LaptopSpeech
 from facenet_identity import FaceNetIdentity
 from fasnet_liveness import FasNetLiveness
+from research_e2e_pad import select_pad_backend
 
 MIN_FREE_BYTES = 100 * 1024 * 1024
 
@@ -31,18 +33,22 @@ def check_camera(index):
 
 
 def check_mic(device):
-    import sounddevice as sd
-
-    with sd.InputStream(device=device, samplerate=RATE, channels=1, dtype="int16") as stream:
-        audio, overflow = stream.read(RATE * 2)
-    if overflow:
-        raise RuntimeError("Microphone input overflowed")
-    if audio.shape != (RATE * 2, 1):
-        raise RuntimeError(f"Expected two seconds of mono audio, got shape {audio.shape}")
-    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64))) / 32768)
+    config = replace(CONFIG, max_record_s=2.0, end_silence_s=3.0)
+    recorder = AudioRecorder(mic=device, config=config)
+    try:
+        recorder.start()
+        finished = recorder.done.wait(timeout=4.0)
+    finally:
+        recorder.stop()
+    if recorder.error:
+        raise RuntimeError(recorder.error)
+    audio, _ = recorder.samples()
+    if not finished or len(audio) < RATE * 2:
+        raise RuntimeError(f"Expected two seconds of timestamped mono audio, got {len(audio)} samples")
+    rms = float(np.sqrt(np.mean(np.square(audio[:RATE * 2], dtype=np.float64))))
     if not np.isfinite(rms) or rms <= 0:
         raise RuntimeError(f"Microphone returned no usable signal (RMS {rms})")
-    return f"2 s at 16 kHz mono, RMS {rms:.6f}"
+    return f"2 s at 16 kHz mono with valid ADC timestamps, RMS {rms:.6f}"
 
 
 def check_tts():
@@ -89,19 +95,30 @@ def check_disk(path):
     return f"{free / 2**20:.0f} MiB free on the log volume (100 MiB minimum)"
 
 
+def check_hypoc_weights():
+    from pad_extra_models import WEIGHTS
+    path = WEIGHTS['hypoc_oulu_x255']
+    if not path.is_file():
+        raise FileNotFoundError(f'Hyp-OC weights missing: {path}')
+    return str(path)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--mic", type=int)
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--log-dir", type=Path, default=Path(__file__).resolve().parent / "attempt_logs")
+    parser.add_argument("--pad-backend", choices=("hypoc", "fasnet"), default=None)
     args = parser.parse_args(argv)
+    backend = select_pad_backend(args.pad_backend)
     checks = (
         ("Camera", lambda: check_camera(args.camera)),
         ("Microphone", lambda: check_mic(args.mic)),
         ("Laptop TTS", check_tts),
         ("C2 models", lambda: check_c2_models(args.assets)),
-        ("Face PAD", lambda: check_face_model(FasNetLiveness)),
+        ("Hyp-OC weights", check_hypoc_weights),
+        *((("Face PAD", lambda: check_face_model(FasNetLiveness)),) if backend == "fasnet" else ()),
         ("FaceNet", lambda: check_face_model(lambda: FaceNetIdentity(backend="onnx"))),
         ("Log disk space", lambda: check_disk(args.log_dir)),
     )

@@ -20,7 +20,7 @@ import argparse
 import secrets
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,8 +29,8 @@ import numpy as np
 
 from auth_pipeline import FriendAuthPipeline
 from c2_voice import (ASSETS as C2_ASSETS, C2Result, collect_voice_enrollment,
-                      pick_challenge_sentence)
-from c2_voice_runtime import C2VoiceRuntime
+                      pick_challenge_sentence, voice_centroid)
+from c2_voice_runtime import C2VoiceRuntime, show_enrollment_feedback
 from challenge1_session import Challenge1FailReason
 from challenge1_tts import prewarm_tts
 from face_bridge import load_face_detector_module
@@ -62,6 +62,7 @@ from research_e2e_decision import (
     KNOWN_LIMITATION,
     STAGE_STATUS,
     REASON_CASCADE_C1_REQUIRED,
+    REASON_PRE_C1_HARD_DENY_C1,
     E2EDecision,
     E2EPhase,
     IdentityState,
@@ -69,7 +70,10 @@ from research_e2e_decision import (
     compare_agg_decisions,
     apply_always_challenge1_route,
     apply_passive_mode_route,
+    apply_pre_c1_hard_deny_post_c1,
     apply_random_cascade_route,
+    apply_voice_only_route,
+    REASON_PRE_C2_HARD_DENY_C2,
     enforce_same_identity_after_c1,
     frozen_pad_banner,
     is_unsupported_pose_identity_gap,
@@ -98,11 +102,21 @@ from challenge1_tts import (
     speak_laptop_only,
 )
 from research_e2e_challenge1 import (
+    C1RuleSetRunConfig,
     RESEARCH_C1_N_STEPS,
     RESEARCH_C1_STEP_TIMEOUT_MS,
     ResearchChallenge1Timing,
     fixed_instruction_sequence_research,
     run_research_challenge1_interactive,
+)
+from research_rule_sets import (
+    C2RuleSetRunConfig,
+    VERDICT_ACCEPT,
+    format_dual_verdict_console,
+    format_c2_dual_verdict_console,
+    parse_rules_flag,
+    rules_active_for_mode,
+    rules_fields_auth_modes,
 )
 from research_post_c1_recenter import (
     DEFAULT_POST_C1_RECENTER_HOLD_S,
@@ -114,6 +128,7 @@ from research_post_c1_recenter import (
 )
 from research_e2e_pad import (
     FROZEN_PAD_MIN_VALID,
+    HypOCWorker, HypOCPadWindowBuffer, select_pad_backend, hypoc_real_min,
     AUTH_PAD_REAL_MIN,
     FROZEN_PAD_REAL_MIN,
     FROZEN_PAD_SPOOF_MIN,
@@ -122,6 +137,7 @@ from research_e2e_pad import (
     eval_from_observation,
     utc_now_iso,
 )
+from research_recording import AttemptRecorder, RecordingFrameReader, observer_call
 from research_facenet_diag import (
     FaceNetEvalDiag,
     crop_content_sha256_12,
@@ -136,6 +152,7 @@ from attempt_logger import (
     FINAL_INCOMPLETE,
     AttemptLogger,
     add_cli_args as add_attempt_log_cli_args,
+    validate_label,
 )
 from attempt_telemetry import AttemptTelemetry
 from session_research_log import (
@@ -146,6 +163,8 @@ from session_research_log import (
     make_reset_event,
     new_session_id,
     plan_random_c1_instructions,
+    labels_from_args,
+    validate_attack_type,
 )
 from research_console import e2e_print
 from research_e2e_display import (
@@ -153,7 +172,7 @@ from research_e2e_display import (
     HudSnapshot,
     ResearchDisplayLoop,
 )
-from research_e2e_hud import build_simple_hud_model, draw_simple_hud_panel, hud_mode_display_label
+from research_e2e_hud import build_simple_hud_model, draw_c2_prompt, draw_simple_hud_panel, hud_mode_display_label
 from research_e2e_perf import (
     LatestFrameReader,
     SessionProfiler,
@@ -193,6 +212,8 @@ from live_enrollment import (
     face_too_small_for_enroll,
     add_live_enroll_cli_args,
     handle_live_clear_cli,
+    LiveEnrollmentCapture,
+    draw_live_enroll_overlay,
     load_live_enrollments,
     next_auto_enroll_name,
     resolve_enroll_name,
@@ -200,6 +221,52 @@ from live_enrollment import (
 )
 
 WINDOW = "VIGIL Research E2E Auth"
+
+
+def _resolve_rules_cli(
+    args: Any,
+    auth_mode: str,
+) -> tuple[str, bool]:
+    try:
+        rules = parse_rules_flag(getattr(args, "rules", "plus"))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    shadow = bool(getattr(args, "shadow", False))
+    _rules_modes = rules_fields_auth_modes()
+    if shadow and auth_mode not in _rules_modes:
+        e2e_print(f"[WARN] --shadow only applies to {_rules_modes}; ignoring")
+        shadow = False
+    if rules == "baseline" and auth_mode not in _rules_modes:
+        e2e_print(f"[WARN] --rules baseline only applies to {_rules_modes}; using plus")
+        rules = "plus"
+    return rules, shadow
+
+
+def _store_c1_dual_verdict(attempt: AttemptState, dual_verdict: Any) -> None:
+    if dual_verdict is None:
+        return
+    attempt.verdict_b2 = str(getattr(dual_verdict, "verdict_b2", "") or "")
+    attempt.verdict_b2_reason = str(getattr(dual_verdict, "verdict_b2_reason", "") or "")
+    attempt.verdict_plus = str(getattr(dual_verdict, "verdict_plus", "") or "")
+    attempt.verdict_plus_reason = str(getattr(dual_verdict, "verdict_plus_reason", "") or "")
+    attempt.plus_first_fail_reason = str(
+        getattr(dual_verdict, "plus_first_fail_reason", "") or ""
+    )
+    attempt.plus_first_fail_ms = getattr(dual_verdict, "plus_first_fail_ms", None)
+    line = format_dual_verdict_console(dual_verdict)
+    attempt.log(line)
+    e2e_print(line)
+    observer_call(
+        attempt.recorder,
+        "event",
+        "rule_set_verdicts",
+        verdict_b2=attempt.verdict_b2,
+        verdict_b2_reason=attempt.verdict_b2_reason,
+        verdict_plus=attempt.verdict_plus,
+        verdict_plus_reason=attempt.verdict_plus_reason,
+        plus_first_fail_reason=attempt.plus_first_fail_reason,
+        plus_first_fail_ms=attempt.plus_first_fail_ms,
+    )
 
 
 def parse_research_auth_mode(
@@ -212,6 +279,7 @@ def parse_research_auth_mode(
       fixed   — active routing + Challenge 1 every session, fixed LEFT[/RIGHT]
       random  — C1 required before acceptance; remaining uncertainty denies
       random_voice — C1 required before acceptance; C2 if still uncertain
+      voice_only — C2 required before acceptance; no C1
       challenge / active — legacy uncertain-triggered Challenge 1
     """
     m = str(mode or "challenge").strip().lower()
@@ -223,8 +291,8 @@ def parse_research_auth_mode(
         return "fixed", True, False
     if m == "random":
         return "random", False, False
-    if m == "random_voice":
-        return "random_voice", False, False
+    if m in ("random_voice", "voice_only"):
+        return m, False, False
     return "challenge", False, False
 
 
@@ -243,6 +311,12 @@ def _plan_c1_instructions_for_attempt(
         attempt.c1_planned_instructions = fixed_instruction_sequence_research(n)
     elif attempt.auth_mode in ("random", "random_voice"):
         attempt.c1_planned_instructions = plan_random_c1_instructions(n, rng=rng)
+        # 12-09 attack-recording aid: VIGIL_C1_FORCE=LEFT|RIGHT pins the (1-step) direction so a
+        # prerecorded head-turn clip can be matched. Research recording only; logged loudly.
+        forced = __import__("os").environ.get("VIGIL_C1_FORCE", "").strip().upper()
+        if forced in ("LEFT", "RIGHT") and n == 1:
+            attempt.c1_planned_instructions = (HeadDirection[f"LOOK_{forced}"],)
+            print(f"[RESEARCH-C1] VIGIL_C1_FORCE={forced}: direction pinned (attack recording)", flush=True)
     else:
         attempt.c1_planned_instructions = None
         attempt.c1_plan_session_id = ""
@@ -252,6 +326,9 @@ def _plan_c1_instructions_for_attempt(
 
 def _init_attempt_session(attempt: AttemptState, *, perf_t: float | None = None) -> None:
     attempt.session_id = new_session_id()
+    if getattr(attempt, 'audio_input_source', None):
+        attempt.audio_input_source = {key: value for key, value in attempt.audio_input_source.items()
+                                     if key not in ('sentence_id', 'selected_file')}
     attempt.session_start_utc = utc_now_iso()
     attempt.session_start_perf = (
         perf_t if perf_t is not None else time.perf_counter()
@@ -275,6 +352,53 @@ def _init_attempt_session(attempt: AttemptState, *, perf_t: float | None = None)
 def _mark_session_final_decision(attempt: AttemptState) -> None:
     """Defer session JSONL until reset/shutdown; stamp decision latency from session start."""
     attempt.defer_session_jsonl = True
+    if getattr(attempt, "rules_shadow", False) and not (
+        getattr(attempt, "verdict_b2", "") or getattr(attempt, "verdict_b3", "")
+    ):
+        # 12-11 review: ended before the B/plus rules diverge (shared S1 stage or a shared
+        # abort before the tracker started) -> both systems get the same final decision.
+        _shared = _val_decision(attempt.last_decision)
+        _key = "verdict_b3" if str(getattr(attempt, "auth_mode", "")) in ("random_voice", "voice_only") else "verdict_b2"
+        setattr(attempt, _key, _shared)
+        setattr(attempt, _key + "_reason", "shared:" + str(attempt.last_reason or ""))
+        attempt.verdict_plus = _shared
+        attempt.verdict_plus_reason = str(attempt.last_reason or "")
+        observer_call(attempt.recorder, "event", "rule_set_final_verdicts", shared=True,
+                      verdict_b=_shared, verdict_plus=_shared, reason=attempt.last_reason)
+    elif getattr(attempt, "rules_shadow", False):
+        if getattr(attempt, "verdict_b2", ""):
+            # S2 shadow: verdict_plus = the live S2+ final decision
+            attempt.verdict_plus = _val_decision(attempt.last_decision)
+            attempt.verdict_plus_reason = str(attempt.last_reason or "")
+            if attempt.pre_c1_hard_deny_reason and attempt.verdict_b2 == VERDICT_ACCEPT:
+                attempt.verdict_b2 = "DENY"
+                attempt.verdict_b2_reason = f"pre_c1_{attempt.pre_c1_hard_deny_reason}"
+            observer_call(attempt.recorder, "event", "rule_set_final_verdicts",
+                          verdict_b2=attempt.verdict_b2, verdict_b2_reason=attempt.verdict_b2_reason,
+                          verdict_plus=attempt.verdict_plus, verdict_plus_reason=attempt.verdict_plus_reason)
+            e2e_print(f"[SHADOW] final verdict_b2={attempt.verdict_b2} ({attempt.verdict_b2_reason}) "
+                      f"verdict_plus={attempt.verdict_plus} ({attempt.verdict_plus_reason})")
+        elif getattr(attempt, "verdict_b3", "") and attempt.auth_mode in ("random_voice", "voice_only"):
+            attempt.verdict_plus = _val_decision(attempt.last_decision)
+            attempt.verdict_plus_reason = str(attempt.last_reason or "")
+            if attempt.pre_c1_hard_deny_reason and attempt.verdict_b3 == VERDICT_ACCEPT:
+                attempt.verdict_b3 = "DENY"
+                attempt.verdict_b3_reason = f"pre_c2_{attempt.pre_c1_hard_deny_reason}"
+            observer_call(
+                attempt.recorder,
+                "event",
+                "rule_set_final_verdicts",
+                verdict_b3=attempt.verdict_b3,
+                verdict_b3_reason=attempt.verdict_b3_reason,
+                verdict_plus=attempt.verdict_plus,
+                verdict_plus_reason=attempt.verdict_plus_reason,
+            )
+            e2e_print(
+                f"[SHADOW] final verdict_b3={attempt.verdict_b3} ({attempt.verdict_b3_reason}) "
+                f"verdict_plus={attempt.verdict_plus} ({attempt.verdict_plus_reason})"
+            )
+    observer_call(attempt.recorder, "event", "decision", decision=_val_decision(attempt.last_decision),
+                  reason=attempt.last_reason)
     if not attempt.final_at_utc:
         attempt.final_at_utc = utc_now_iso()
     if attempt.time_to_decision_ms is None:
@@ -293,6 +417,8 @@ def _flush_session_jsonl(
     reason: str,
     retries: int = 0,
 ) -> None:
+    observer_call(attempt.recorder, "finish", final_decision, reason)
+    _count_label_done(attempt, final_decision)
     logger = attempt.session_logger
     if logger is None:
         return
@@ -388,11 +514,14 @@ class AttemptState:
     post_challenge1: bool = False
     expected_identity: str | None = None
     pre_c1_pad_median: float | None = None
+    pre_c1_hard_deny_reason: str | None = None
     challenge1_note: str = ""
     recenter_note: str = ""
     challenge2_status: str = STAGE_STATUS["challenge2_voice"]
     final_at_utc: str | None = None
     session_t0: float = field(default_factory=time.perf_counter)
+    pad_backend: str = "fasnet"
+    pad_hypoc_threshold: float | None = None
     live_fasnet_real: float | None = None
     live_fasnet_spoof: float | None = None
     live_fasnet_class: str | None = None
@@ -420,7 +549,19 @@ class AttemptState:
     c1_trigger_reasons: list[str] = field(default_factory=list)
     c2_trigger_reasons: list[str] = field(default_factory=list)
     c2_used_sentence_ids: set[int] = field(default_factory=set)
+    c2_forced_sentence_id: int | str = ""
+    c2_mic: str = ""
     c2_fields: dict[str, Any] = field(default_factory=dict)
+    rules_set: str = "plus"
+    rules_shadow: bool = False
+    verdict_b2: str = ""
+    verdict_b2_reason: str = ""
+    verdict_b3: str = ""
+    verdict_b3_reason: str = ""
+    verdict_plus: str = ""
+    verdict_plus_reason: str = ""
+    plus_first_fail_reason: str = ""
+    plus_first_fail_ms: float | None = None
     session_id: str = ""
     session_start_utc: str = ""
     session_start_perf: float = 0.0
@@ -432,6 +573,9 @@ class AttemptState:
     identity_median_l2: float | None = None
     interaction_mode: str = "generic"
     session_logger: Any = field(default=None, repr=False)
+    recorder: Any = field(default=None, repr=False)
+    record_path: str = ""
+    input_source: str = ""
     # Optional observer (CSV log + Webots events); never affects decisions.
     telemetry: Any = field(default=None, repr=False)
     # Last FaceNet eval in this window (detect abrupt L2/norm jumps / dup frames).
@@ -538,6 +682,64 @@ def _draw_live_enroll_name_popup(
         _put(frame, error, (x0 + 18, y0 + panel_h - 26), _RED, 0.48, 2)
 
 
+LABEL_PRESETS = {
+    "1": ("REAL", "none"),
+    "2": ("PRINT", "print"),
+    "3": ("MOVING_PRINT", "moving_print"),
+    "4": ("SCREEN", "replay"),
+    "5": ("SCREEN", "head_turn_replay"),
+    "6": ("PRINT", "head_turn_replay"),
+    "7": ("PRINT", "photo_live_reader"),
+    "8": ("SCREEN", "replay_voice"),
+    "9": ("REAL", "control_wrong_direction"),
+    "0": ("REAL", "control_wrong_sentence"),
+}
+
+
+def _try_label_key(key: int, args: Any, attempt: AttemptState) -> bool:
+    """Main-session keys only; the enrollment name popup owns its own polling."""
+    preset = LABEL_PRESETS.get(chr(key)) if ord("0") <= key <= ord("9") else None
+    if preset is None:
+        return False
+    label, attack_type = preset
+    # Reuse CLI validators before changing any label source.
+    label = validate_label(label)
+    attack_type = validate_attack_type(attack_type)
+    args.label, args.attack_type = label, attack_type
+    labels = labels_from_args(args)
+    if attempt.session_logger is not None:
+        attempt.session_logger.labels = labels
+    if attempt.telemetry is not None:
+        attempt.telemetry.label = label
+    observer_call(attempt.recorder, "update_labels", labels)
+    observer_call(attempt.recorder, "event", "label_change", key=chr(key),
+                  scenario_label=label, attack_type=attack_type)
+    attempt.log(f"label_change key={chr(key)} label={label} attack_type={attack_type}")
+    e2e_print(f"[LABEL] {label} / {attack_type}")
+    return True
+
+
+# Finished (non-INCOMPLETE) attempts per (label, attack_type) in this run.
+LABEL_DONE_COUNTS: dict[tuple[str, str], int] = {}
+
+
+def _count_label_done(attempt: AttemptState, final_decision: str) -> None:
+    if final_decision == FINAL_INCOMPLETE:
+        return
+    labels = getattr(attempt.session_logger, "labels", None)
+    if labels is None:
+        return
+    key = (str(labels.scenario_label), str(labels.attack_type))
+    LABEL_DONE_COUNTS[key] = LABEL_DONE_COUNTS.get(key, 0) + 1
+
+
+def _draw_current_label(frame: np.ndarray, labels: Any) -> None:
+    done = LABEL_DONE_COUNTS.get((str(labels.scenario_label), str(labels.attack_type)), 0)
+    text = f"LABEL: {labels.scenario_label} / {labels.attack_type}  | done: {done}"
+    width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)[0][0]
+    _put(frame, text, (max(8, frame.shape[1] - width - 12), 60), _AMBER, 0.7, 2)
+
+
 def prompt_live_enroll_name_on_window(
     *,
     cap: Any,
@@ -547,7 +749,7 @@ def prompt_live_enroll_name_on_window(
     interrupt_check: Callable[[], bool],
 ) -> str | None:
     """Block until the operator confirms a live-enroll name or cancels (Esc)."""
-    buffer = next_auto_enroll_name(existing_names)
+    buffer = ""
     error = ""
     t0 = time.perf_counter()
     while not interrupt_check():
@@ -626,7 +828,10 @@ def _draw_hud(
             auth_mode=attempt.auth_mode,
             pad_elapsed_s=elapsed_win,
             pad_remain_s=remain,
-            live_fasnet_real=attempt.live_fasnet_real,
+            # hypoc: same screen field as before, filled with the running Hyp-OC median (Seif 12-09)
+            live_fasnet_real=(((pad_buf.decide_current().median_real if collecting and pad_buf.n_frames() else None)
+                               or attempt.pad_median) if attempt.pad_backend == "hypoc"
+                              else attempt.live_fasnet_real),
             live_distance=live_distance,
             live_recognized=live_recognized,
             identity_state=id_state,
@@ -638,7 +843,13 @@ def _draw_hud(
             challenge1_note=attempt.challenge1_note,
             gallery_empty=gallery_empty,
         )
-        draw_simple_hud_panel(frame, model)
+        rule_verdicts: tuple[tuple[str, str], ...] = ()
+        if getattr(attempt, "rules_shadow", False):
+            if attempt.auth_mode in ("random_voice", "voice_only"):
+                rule_verdicts = (("B3", attempt.verdict_b3), ("S3+", attempt.verdict_plus))
+            else:
+                rule_verdicts = (("B2", attempt.verdict_b2), ("S2+", attempt.verdict_plus))
+        draw_simple_hud_panel(frame, model, rule_verdicts=rule_verdicts)
         cam_color = _GREEN if camera_state == "frames_ok" else _AMBER
         _put(
             frame,
@@ -736,30 +947,43 @@ def _draw_hud(
     y += 22
     y = line(
         f"Obs in window: {pad_buf.n_frames()}  "
-        f"valid(last)={attempt.pad_n_valid}/{FROZEN_PAD_MIN_VALID}",
+        f"valid(last)={attempt.pad_n_valid}/"
+        f"{3 if attempt.pad_backend == 'hypoc' else FROZEN_PAD_MIN_VALID}",
         y,
         _WHITE,
         0.45,
     )
     med = f"{attempt.pad_median:.3f}" if attempt.pad_median is not None else "—"
     y = line(f"Aggregated PAD: {attempt.pad_state}  median_real={med}", y, _WHITE, 0.48)
-    live_r = (
-        f"{attempt.live_fasnet_real:.3f}"
-        if attempt.live_fasnet_real is not None
-        else "—"
-    )
-    y = line(
-        f"Live FasNet: class={attempt.live_fasnet_class or '—'}  real={live_r}",
-        y,
-        _WHITE,
-        0.45,
-    )
-    y = line(
-        f"Gates: REAL>={AUTH_PAD_REAL_MIN} SPOOF>={FROZEN_PAD_SPOOF_MIN}",
-        y,
-        _WHITE,
-        0.42,
-    )
+    if attempt.pad_backend == "hypoc":
+        # Seif 12-09: same simple lines as before; no model name, no threshold on screen.
+        current = pad_buf.decide_current() if collecting else None
+        live_med = current.median_real if current else attempt.pad_median
+        live_n = current.n_valid if current else attempt.pad_n_valid
+        if live_med is None or (live_n or 0) < 3:
+            live_cls, live_txt = "—", "—"
+        else:
+            live_cls = "REAL" if live_med >= attempt.pad_hypoc_threshold else "SPOOF"
+            live_txt = f"{live_med:.3f}"
+        y = line(f"Live PAD: class={live_cls}  real={live_txt}", y, _WHITE, 0.45)
+    else:
+        live_r = (
+            f"{attempt.live_fasnet_real:.3f}"
+            if attempt.live_fasnet_real is not None
+            else "—"
+        )
+        y = line(
+            f"Live FasNet: class={attempt.live_fasnet_class or '—'}  real={live_r}",
+            y,
+            _WHITE,
+            0.45,
+        )
+        y = line(
+            f"Gates: REAL>={AUTH_PAD_REAL_MIN} SPOOF>={FROZEN_PAD_SPOOF_MIN}",
+            y,
+            _WHITE,
+            0.42,
+        )
 
     y = section("--- FaceNet identity ---", y)
     live_l2 = f"{live_distance:.2f}" if live_distance is not None else "—"
@@ -838,6 +1062,35 @@ def _open_camera(args: argparse.Namespace) -> Any:
     return open_session_camera(args)
 
 
+def _parse_c2_mic_cli(value: str) -> int | str:
+    if str(value).lower() == "robot":
+        return "robot"
+    return int(value)
+
+
+def apply_post_parse_defaults(args: argparse.Namespace) -> None:
+    """Default C2 mic: robot camera without ``--c2-mic`` uses the Yanshee mic."""
+    if hasattr(args, "c2_mic"):
+        return
+    args.c2_mic = "robot" if is_robot_camera(getattr(args, "camera", 0)) else None
+
+
+def c2_mic_log_label(mic: int | str | None, *, audio_injection: Any = None) -> str:
+    if audio_injection is not None:
+        return "file"
+    if mic == "robot":
+        return "robot"
+    if mic is None:
+        try:
+            import sounddevice as sd
+
+            idx = sd.default.device[0]
+            return f"laptop:{idx}"
+        except Exception:
+            return "laptop:0"
+    return f"laptop:{int(mic)}"
+
+
 def _val_decision(decision: E2EDecision | str) -> str:
     return str(getattr(decision, "value", decision))
 
@@ -909,6 +1162,7 @@ def _reset_attempt(
     attempt.post_challenge1 = False
     attempt.expected_identity = None
     attempt.pre_c1_pad_median = None
+    attempt.pre_c1_hard_deny_reason = None
     attempt.challenge1_note = ""
     attempt.recenter_note = ""
     attempt.unsupported_pose_count = 0
@@ -925,6 +1179,7 @@ def _reset_attempt(
     attempt._prev_facenet_norm = None
     attempt._prev_facenet_frame_seq = None
     attempt.session_id = next_session_id
+    observer_call(attempt.recorder, "reset")
     attempt.session_start_utc = utc_now_iso()
     attempt.session_start_perf = time.perf_counter()
     attempt.session_reset_events = []
@@ -935,6 +1190,23 @@ def _reset_attempt(
     attempt.defer_session_jsonl = False
     attempt.time_to_decision_ms = None
     attempt.timeout_count = 0
+    # 11-27: per-session C2/trigger fields must not leak into the next session's
+    # log row (11-24 robot log repeated a stale c2_sentence_id). The used-sentence
+    # set intentionally persists across sessions of one run (no repeats).
+    attempt.session_total_ms = None
+    attempt.identity_median_l2 = None
+    attempt.c2_fields = {}
+    attempt.verdict_b2 = ""
+    attempt.verdict_b2_reason = ""
+    attempt.verdict_b3 = ""
+    attempt.verdict_b3_reason = ""
+    attempt.verdict_plus = ""
+    attempt.verdict_plus_reason = ""
+    attempt.plus_first_fail_reason = ""
+    attempt.plus_first_fail_ms = None
+    attempt.c1_trigger_reasons = []
+    attempt.c2_trigger_reasons = []
+    attempt.challenge2_status = STAGE_STATUS["challenge2_voice"]
     _plan_c1_instructions_for_attempt(attempt)
     if attempt.c1_planned_instructions:
         seq = ">".join(d.value for d in attempt.c1_planned_instructions)
@@ -1092,10 +1364,41 @@ def _apply_pad_route(
                 f"PASSIVE_MODE binary deny ({route_pre_passive.decision.value}"
                 f"->{route.decision.value} reason={route.reason})"
             )
+    route_pre_random = route
     route = apply_random_cascade_route(
         route, mode=attempt.auth_mode, identity=identity,
         expected_identity=attempt.expected_identity, post_challenge1=attempt.post_challenge1,
     )
+    if (
+        route.decision == E2EDecision.CHALLENGE1_REQUIRED
+        and route.reason == REASON_PRE_C1_HARD_DENY_C1
+    ):
+        attempt.pre_c1_hard_deny_reason = route_pre_random.reason
+    route = apply_pre_c1_hard_deny_post_c1(
+        route,
+        mode=attempt.auth_mode,
+        pre_c1_hard_deny_reason=attempt.pre_c1_hard_deny_reason,
+    )
+    if attempt.auth_mode == "voice_only":
+        route_pre_voice = route
+        route = apply_voice_only_route(route, identity=identity)
+        if route.reason == REASON_PRE_C2_HARD_DENY_C2:
+            attempt.pre_c1_hard_deny_reason = route_pre_voice.reason
+    if attempt.recorder is not None:
+        observer_call(attempt.recorder, "event", "window_close",
+                      window_id=getattr(attempt.recorder, "current_window", None),
+                      post_challenge1=attempt.post_challenge1,
+                      pad_state=decision_state, median_real=median_real,
+                      pad_backend=attempt.pad_backend,
+                      pad_hypoc_median=median_real if attempt.pad_backend == "hypoc" else None,
+                      pad_hypoc_threshold=attempt.pad_hypoc_threshold,
+                      n_frames=n_frames, n_valid=n_valid, identity=asdict(identity),
+                      continuity=asdict(cont), identity_agg_policy=policy,
+                      invalid_retry_count=attempt.invalid_retries,
+                      unsupported_pose=unsupported_pose, pose_recenter_count=attempt.pose_recenter_count,
+                      expected_identity=attempt.expected_identity,
+                      pre_c1_hard_deny_reason=attempt.pre_c1_hard_deny_reason,
+                      decision=route.decision.value, reason=route.reason)
     attempt.last_decision = route.decision
     attempt.last_reason = route.reason
     attempt.phase = route.phase
@@ -1208,6 +1511,8 @@ def _apply_pad_route(
             ["identity_uncertain"] if identity.state == IdentityState.UNCERTAIN else [])
         if route.reason == REASON_CASCADE_C1_REQUIRED:
             attempt.c1_trigger_reasons.append(route.reason)
+        if route.reason == REASON_PRE_C1_HARD_DENY_C1:
+            attempt.c1_trigger_reasons.append("pre_c1_hard_deny")
         attempt.expected_identity = identity.best_identity
         attempt.pre_c1_pad_median = median_real
         attempt.distances_in_window.clear()
@@ -1220,21 +1525,76 @@ def _apply_pad_route(
     elif route.decision == E2EDecision.CHALLENGE2_REQUIRED:
         attempt.c2_trigger_reasons = (["pad_uncertain"] if decision_state == "UNCERTAIN" else []) + (
             ["identity_uncertain"] if identity.state == IdentityState.UNCERTAIN else [])
+        if attempt.auth_mode == "voice_only":
+            attempt.expected_identity = identity.best_identity
+            attempt.c2_trigger_reasons.append(route.reason)
         pad_buf.reset()
     if attempt.telemetry is not None:
         attempt.telemetry.on_route(attempt, route)
 
 
-def _finish_c2_attempt(attempt: AttemptState, result: C2Result) -> None:
+def _store_c2_dual_verdict(attempt: AttemptState, dual_verdict: Any) -> None:
+    if dual_verdict is None:
+        return
+    attempt.verdict_b3 = str(getattr(dual_verdict, "verdict_b3", "") or "")
+    attempt.verdict_b3_reason = str(getattr(dual_verdict, "verdict_b3_reason", "") or "")
+    attempt.verdict_plus = str(getattr(dual_verdict, "verdict_plus", "") or "")
+    attempt.verdict_plus_reason = str(getattr(dual_verdict, "verdict_plus_reason", "") or "")
+    attempt.plus_first_fail_reason = str(
+        getattr(dual_verdict, "plus_first_fail_reason", "") or ""
+    )
+    attempt.plus_first_fail_ms = getattr(dual_verdict, "plus_first_fail_ms", None)
+    line = format_c2_dual_verdict_console(dual_verdict)
+    attempt.log(line)
+    observer_call(
+        attempt.recorder,
+        "event",
+        "rule_set_verdicts",
+        verdict_b3=attempt.verdict_b3,
+        verdict_b3_reason=attempt.verdict_b3_reason,
+        verdict_plus=attempt.verdict_plus,
+        verdict_plus_reason=attempt.verdict_plus_reason,
+        plus_first_fail_reason=attempt.plus_first_fail_reason,
+        plus_first_fail_ms=attempt.plus_first_fail_ms,
+    )
+
+
+def _finish_c2_attempt(
+    attempt: AttemptState,
+    result: C2Result,
+    *,
+    dual_verdict: Any = None,
+) -> None:
+    observer_call(attempt.recorder, "event", "c2_result", passed=result.passed,
+                  fail_reason=result.fail_reason, fields=result.log_fields())
     attempt.c2_fields = result.log_fields()
-    unavailable = result.fail_reason in ('no_voice_enrollment', 'models_unavailable', 'tts_unavailable')
-    route = route_after_challenge2(passed=result.passed, fail_reason=result.fail_reason, unavailable=unavailable)
+    if getattr(attempt, "c2_mic", ""):
+        attempt.c2_fields["c2_mic"] = attempt.c2_mic
+    if dual_verdict is not None:
+        _store_c2_dual_verdict(attempt, dual_verdict)
+    passed = result.passed
+    fail_reason = result.fail_reason
+    if (
+        attempt.auth_mode in ("random_voice", "voice_only")
+        and attempt.rules_set == "baseline"
+        and not attempt.rules_shadow
+        and dual_verdict is not None
+    ):
+        passed = attempt.verdict_b3 == VERDICT_ACCEPT
+        fail_reason = "" if passed else attempt.verdict_b3_reason
+    unavailable = fail_reason in ('no_voice_enrollment', 'models_unavailable', 'tts_unavailable')
+    route = route_after_challenge2(passed=passed, fail_reason=fail_reason, unavailable=unavailable)
     attempt.challenge2_status = 'CHALLENGE2_UNAVAILABLE' if unavailable else 'IMPLEMENTED'
     attempt.c2_fields['c2_availability'] = attempt.challenge2_status
     attempt.phase = route.phase
     # Preserve the unavailable placeholder/status, but record the auth result as DENY.
     attempt.last_decision = E2EDecision.DENY if unavailable else route.decision
     attempt.last_reason = route.reason
+    if attempt.pre_c1_hard_deny_reason and attempt.last_decision != E2EDecision.DENY:
+        # C2 ran only to record evidence; a pre-voice hard deny is never overturned.
+        attempt.last_decision = E2EDecision.DENY
+        attempt.last_reason = f"pre_c2_hard_deny:{attempt.pre_c1_hard_deny_reason}"
+        attempt.phase = E2EPhase.DENY
     _mark_session_final_decision(attempt)
     attempt.log(f"C2 decision={attempt.last_decision.value} reason={route.reason} "
                 f"WER={result.wer} speaker={result.speaker_score} lip={result.lipsync_score} "
@@ -1251,28 +1611,56 @@ def run_session(
     interrupt: InterruptFlag,
     shutdown: SessionShutdown | None = None,
 ) -> int:
+    apply_post_parse_defaults(args)
+    pad_backend = select_pad_backend(getattr(args, "pad_backend", None))
+    hypoc_threshold = hypoc_real_min() if pad_backend == "hypoc" else None
+    print(f"[INFO] pad_backend={pad_backend} hypoc_real_min={hypoc_threshold} "
+          "(VIGIL_HYPOC_REAL_MIN override supported)")
     shutdown = shutdown or SessionShutdown(interrupt)
     setattr(args, "_session_stop", shutdown.stop_event)
     use_display_thread = bool(getattr(args, "display_thread", False))
     console_handler_on = not bool(getattr(args, "no_console_handler", False))
-    print(
-        f"[INFO] Session flags: console_handler={'on' if console_handler_on else 'off'} "
-        f"display_thread={'on' if use_display_thread else 'off'}",
-        file=sys.stderr,
-    )
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
     run_mode_raw = str(getattr(args, "mode", "challenge"))
     run_mode, c1_always, passive_mode = parse_research_auth_mode(run_mode_raw)
+    rules_set, rules_shadow = _resolve_rules_cli(args, run_mode)
+    enrollment_only = bool(getattr(args, "enrollment_only", False))
+    audio_injection = None
+    if any(getattr(args, key, None) for key in ('c2_audio_file', 'c2_audio_dir', 'c2_audio_fallback')):
+        if run_mode not in ('voice_only', 'random_voice') or enrollment_only:
+            raise SystemExit('C2 audio injection requires voice_only/random_voice authentication')
+        from c2_audio_injection import AudioInjection
+        try:
+            audio_injection = AudioInjection(file=getattr(args, 'c2_audio_file', None),
+                directory=getattr(args, 'c2_audio_dir', None), fallback=getattr(args, 'c2_audio_fallback', None))
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+    session_c2_mic_label = c2_mic_log_label(getattr(args, "c2_mic", None), audio_injection=audio_injection)
+    print(f"C2 mic: {session_c2_mic_label}", flush=True)
+    if enrollment_only:
+        use_display_thread = False
+    print(
+        f"[INFO] Session flags: console_handler={'on' if console_handler_on else 'off'} "
+        f"display_thread={'on' if use_display_thread else 'off'}",
+        file=sys.stderr,
+    )
     banner = frozen_pad_banner(identity_agg_policy=identity_agg)
+    banner.update(pad_backend=pad_backend, pad_hypoc_threshold=hypoc_threshold)
+    if pad_backend == "hypoc":
+        banner.update(method="median_hypoc", real_min=hypoc_threshold, spoof_min=None, min_valid=3)
     e2e_print("[INFO] VIGIL LOCAL RESEARCH E2E - production_activation=False")
     e2e_print(f"[INFO] stages={banner['stages']}")
-    e2e_print(
-        f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median auth REAL>={AUTH_PAD_REAL_MIN} "
-        f"(enrollment per-frame REAL>={FROZEN_PAD_REAL_MIN}) "
-        f"SPOOF>={FROZEN_PAD_SPOOF_MIN} min_valid={FROZEN_PAD_MIN_VALID}"
-    )
+    if pad_backend == "fasnet":
+        e2e_print(
+            f"[INFO] frozen PAD: {FROZEN_PAD_WINDOW_S}s median auth REAL>={AUTH_PAD_REAL_MIN} "
+            f"(enrollment per-frame REAL>={FROZEN_PAD_REAL_MIN}) "
+            f"SPOOF>={FROZEN_PAD_SPOOF_MIN} min_valid={FROZEN_PAD_MIN_VALID}"
+        )
+    else:
+        e2e_print(f"[INFO] hypoc PAD: {FROZEN_PAD_WINDOW_S}s median "
+                  f"REAL>={hypoc_threshold} else SPOOF; min_valid=3")
     e2e_print(f"[INFO] FaceNet threshold={MATCH_THRESHOLD} ({MATCH_THRESHOLD_STATUS})")
     e2e_print(
         f"[INFO] FaceNet window aggregation={identity_agg} "
@@ -1285,7 +1673,9 @@ def run_session(
         )
     e2e_print(f"[WARN] {KNOWN_LIMITATION}")
     e2e_print(f"[WARN] {FACENET_UNCERTAIN_GAP}")
-    e2e_print("[INFO] Challenge 2 voice: implemented for random_voice; operating points not calibrated")
+    e2e_print("[INFO] Challenge 2 voice: implemented; operating points not calibrated"
+              if run_mode == "voice_only" else
+              "[INFO] Challenge 2 voice: implemented for random_voice; operating points not calibrated")
     if passive_mode:
         e2e_print(
             "[INFO] mode=passive: binary ACCEPT only on PAD=REAL + identity=MATCH "
@@ -1305,6 +1695,8 @@ def run_session(
         e2e_print(
             f"[INFO] mode={run_mode}: session-bound random C1 is required before acceptance"
         )
+    elif run_mode == "voice_only":
+        e2e_print("[INFO] mode=voice_only: voice is required before acceptance")
     else:
         e2e_print(
             "[INFO] Challenge 1 when PAD=UNCERTAIN or FaceNet=UNCERTAIN "
@@ -1383,9 +1775,47 @@ def run_session(
         enrollment_path=live_path,
         match_threshold=MATCH_THRESHOLD,
         fasnet_policy=active_research_policy(),
+        enable_fasnet=pad_backend == "fasnet",
     )
-    print("[INFO] Warming FasNet + FaceNet...")
+    print(f"[INFO] Warming {pad_backend} + FaceNet...")
     pipeline.warm_up()
+    voice_runtime = C2VoiceRuntime(
+        assets=Path(getattr(args, "c2_assets", C2_ASSETS)),
+        device=str(getattr(args, "c2_device", "auto")),
+        model_name=str(getattr(args, "c2_asr_model", "small.en")),
+        mic=getattr(args, "c2_mic", None), speak=not args.no_tts,
+        enroll_asr_debug_dir=getattr(args, "enroll_asr_debug_dir", None),
+    )
+    if audio_injection is not None:
+        voice_runtime.audio_injection = audio_injection
+    if getattr(args, "c2_mic", None) == "robot" and audio_injection is None:
+        from robot_mic import RobotMicStream, robot_recorder_factory
+
+        mic_ip = require_robot_ip(args, context="--c2-mic robot")
+        robot_mic_stream = RobotMicStream(mic_ip)
+        e2e_print("[INFO] Starting robot microphone stream (JupyterLab :8888 -> TCP :7071)...")
+        try:
+            robot_mic_stream.start()
+        except Exception as exc:
+            raise SystemExit(f"[FAIL] Robot microphone unavailable: {type(exc).__name__}: {exc}")
+        shutdown.register("robot_mic", robot_mic_stream.close)
+        voice_runtime.recorder_factory = robot_recorder_factory(robot_mic_stream)
+        e2e_print("[INFO] Challenge 2 uses the ROBOT microphone")
+    if (
+        run_mode in ("random_voice", "voice_only")
+        and not enrollment_only
+        and not shutdown.stop_event.is_set()
+        and any(voice_centroid(record) is not None for record in identities.values())
+    ):
+        e2e_print("[INFO] Warming Challenge 2 voice models...")
+        voice_warmup_start = time.perf_counter()
+        try:
+            voice_runtime.engine()
+        except Exception as exc:
+            e2e_print(f"[WARN] Challenge 2 startup warm-up failed ({type(exc).__name__}: {exc})")
+        else:
+            warmup_ms = (time.perf_counter() - voice_warmup_start) * 1000
+            e2e_print(f"[INFO] Challenge 2 voice models ready in {warmup_ms:.0f} ms")
     robot_voice: RobotVoiceController | None = None
     robot_vol_restore: int | None = None
     robot_http: YansheeHttpClient | None = None
@@ -1417,6 +1847,9 @@ def run_session(
             stop_event=shutdown.stop_event,
         )
         worker.startup()
+        # Challenge 2 instructions on the robot too; blocking so the mic opens after speech ends.
+        voice_runtime.instruction_speaker = lambda text: worker.speak(text, blocking=True)
+        voice_runtime.instruction_purger = worker.purge
         robot_voice = RobotVoiceController(
             worker,
             detail=str(getattr(args, "robot_voice_detail", "minimal")),
@@ -1473,12 +1906,29 @@ def run_session(
             f"mode={diag_capture_mode} (C=force capture once)"
         )
 
-    pad_buf = FrozenPadWindowBuffer()
+    hypoc_worker = HypOCWorker() if pad_backend == "hypoc" else None
+    if hypoc_worker is not None:
+        shutdown.register("hypoc_pad", hypoc_worker.close)
+        # Warm-up: load Hyp-OC weights before the first attempt (lazy load would eat the first PAD window).
+        _warm = getattr(hypoc_worker, "warm", None)
+        if _warm is not None:
+            print(f"[INFO] Hyp-OC PAD warm-up: {_warm()}")
+    voice_runtime.pad_backend = pad_backend
+    voice_runtime.hypoc_worker = hypoc_worker
+    voice_runtime.hypoc_threshold = hypoc_threshold
+
+    pad_buf = (HypOCPadWindowBuffer(real_min=hypoc_threshold) if pad_backend == "hypoc"
+               else FrozenPadWindowBuffer())
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    attempt.pad_backend = pad_backend
+    attempt.pad_hypoc_threshold = hypoc_threshold
     attempt.c1_always = c1_always
     attempt.c1_steps = int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS))
     attempt.interaction_mode = str(getattr(args, "interaction_mode", "generic") or "generic")
     attempt.session_logger = default_session_logger_from_args(args)
+    attempt.input_source = str(args.camera)
+    if audio_injection is not None:
+        attempt.audio_input_source = audio_injection.description()
     _init_attempt_session(attempt)
     attempt.neck_center = YansheeNeckCenter.maybe_create(args)
     if robot_voice is not None:
@@ -1497,7 +1947,7 @@ def run_session(
         mode=run_mode,
         c1_steps=(
             None
-            if run_mode == "passive"
+            if run_mode in ("passive", "voice_only")
             else int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS))
         ),
         label=str(getattr(args, "label", "") or ""),
@@ -1506,13 +1956,19 @@ def run_session(
         voice=decision_voice,
     )
     attempt.auth_mode = run_mode
+    attempt.rules_set = rules_set
+    attempt.rules_shadow = rules_shadow
+    if getattr(args, "record_dir", None) is not None:
+        try:
+            attempt.recorder = AttemptRecorder(
+                args.record_dir, attempt, labels=labels_from_args(args),
+                thresholds=dict(banner,
+                                continuity=asdict(RESEARCH_CONTINUITY),
+                                move_closer_gate=not getattr(args, "no_move_closer", False)),
+                camera_source=args.camera)
+        except Exception as exc:
+            e2e_print(f"[WARN] recording unavailable: {exc}")
     attempt.telemetry = tele
-    voice_runtime = C2VoiceRuntime(
-        assets=Path(getattr(args, "c2_assets", C2_ASSETS)),
-        device=str(getattr(args, "c2_device", "auto")),
-        model_name=str(getattr(args, "c2_asr_model", "small.en")),
-        mic=getattr(args, "c2_mic", None), speak=not args.no_tts,
-    )
     _plan_c1_instructions_for_attempt(attempt)
     attempt.log(
         f"session start session_id={attempt.session_id} "
@@ -1530,10 +1986,12 @@ def run_session(
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     except Exception:  # noqa: BLE001
         pass
-    cap = LatestFrameReader(
+    reader_type = RecordingFrameReader if attempt.recorder is not None else LatestFrameReader
+    cap = reader_type(
         cap,
         profiler=profiler if profiler.enabled else None,
         stop_event=shutdown.stop_event,
+        **({"observer": attempt.recorder} if attempt.recorder is not None else {}),
     )
     # Best-effort backend label for Camo / MSMF / DSHOW debugging.
     backend_name = type(cap).__name__
@@ -1552,7 +2010,8 @@ def run_session(
     if neck_center is not None:
         neck_center._stop_event = shutdown.stop_event
         neck_center.before_attempt_start(attempt, telemetry_hold=False)
-    tele.start(attempt)
+    if not enrollment_only:
+        tele.start(attempt)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     preview = None  # optional robot-display preview (off by default)
     if getattr(args, "webots_preview", False):
@@ -1570,6 +2029,8 @@ def run_session(
     def _handle_session_key(key: int) -> None:
         nonlocal debug, capture_once
         if shutdown.key_requests_quit(key):
+            return
+        if _try_label_key(key, args, attempt):
             return
         if key in (ord("r"), ord("R")):
             _reset_attempt(attempt, pad_buf)
@@ -1638,6 +2099,7 @@ def run_session(
 
     def _draw_hud_for_display(frame: np.ndarray, **kwargs: Any) -> None:
         _draw_hud(frame, gallery_empty=gallery_empty, **kwargs)
+        _draw_current_label(frame, labels_from_args(args))
 
     if use_display_thread:
         display_watchdog = DisplayHangWatchdog()
@@ -1718,6 +2180,12 @@ def run_session(
         nonlocal gallery_empty
         if key not in (ord("e"), ord("E")):
             return
+
+        def enrollment_stop_check() -> bool:
+            return shutdown.stop_event.is_set() or shutdown.window_closed_requests_quit(
+                WINDOW, preview_window_closed(WINDOW)
+            )
+
         existing = set((pipeline.enrollments.get("identities") or {}).keys())
         cli_name = (getattr(args, "enroll_name", "") or "").strip()
         if display_loop is not None:
@@ -1747,17 +2215,50 @@ def run_session(
                 else speak_instruction
             )
 
-            def enroll_voice(session):
-                voice_gallery = {"identities": dict(pipeline.enrollments.get("identities") or {})}
-                voice_gallery["identities"][name] = {"embeddings": session.embeddings}
-                voice_index = build_enrollment_index(voice_gallery)
-                return collect_voice_enrollment(name, lambda sentence, enrollment: voice_runtime.run_utterance(
-                    sentence, expected_user=name, gallery=voice_gallery, enrollment_index=voice_index,
-                    cap=cap, window=WINDOW, detector=detector, fasnet=fasnet, facenet=facenet,
-                    poll_key=poll_key_code, stop_check=shutdown.stop_event.is_set,
-                    preprocess=facenet_preprocess, min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
-                    enrollment=enrollment,
-                ))
+            voice_callback = None
+            if run_mode in ("random_voice", "voice_only"):
+
+                def enroll_voice(session):
+                    voice_gallery = {"identities": dict(pipeline.enrollments.get("identities") or {})}
+                    voice_gallery["identities"][name] = {"embeddings": session.embeddings}
+                    voice_index = build_enrollment_index(voice_gallery)
+
+                    def run_ut(sentence, enrollment, enrollment_retry=False, enrollment_progress=None):
+                        return voice_runtime.run_utterance(
+                            sentence,
+                            expected_user=name,
+                            gallery=voice_gallery,
+                            enrollment_index=voice_index,
+                            cap=cap,
+                            window=WINDOW,
+                            detector=detector,
+                            fasnet=fasnet,
+                            facenet=facenet,
+                            poll_key=poll_key_code,
+                            stop_check=enrollment_stop_check,
+                            preprocess=facenet_preprocess,
+                            min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                            enrollment=enrollment,
+                            enrollment_retry=enrollment_retry,
+                            enrollment_progress=enrollment_progress,
+                        )
+
+                    return collect_voice_enrollment(
+                        name,
+                        run_ut,
+                        show_feedback=lambda sentence, message, enrollment_progress=None: show_enrollment_feedback(
+                            sentence,
+                            message,
+                            cap=cap,
+                            window=WINDOW,
+                            poll_key=poll_key_code,
+                            stop_check=enrollment_stop_check,
+                            enrollment_progress=enrollment_progress,
+                        ),
+                        speak_feedback=lambda text: enroll_speak(text, blocking=True),
+                    )
+
+                voice_callback = enroll_voice
 
             ok_enroll, msg = run_live_enroll_loop(
                 cap=cap,
@@ -1768,34 +2269,41 @@ def run_session(
                 identity=name,
                 live_path=live_path,
                 poll_key=poll_key_code,
-                interrupt_check=shutdown.stop_event.is_set,
+                interrupt_check=enrollment_stop_check,
                 min_interval_s=eval_interval_s,
                 on_hold_telemetry=(
-                    (lambda: tele.hold_events()) if tele is not None else None
+                    (lambda: tele.hold_events())
+                    if tele is not None and not enrollment_only
+                    else None
                 ),
                 on_release_telemetry=(
-                    (lambda: tele.release_events()) if tele is not None else None
+                    (lambda: tele.release_events())
+                    if tele is not None and not enrollment_only
+                    else None
                 ),
                 on_enroll_start=(
                     (lambda: tele.on_enroll_start(attempt, identity=name))
-                    if tele is not None
+                    if tele is not None and not enrollment_only
                     else None
                 ),
                 on_enroll_progress=(
                     (lambda c, t, h: tele.on_enroll_progress(attempt, c, t, h))
-                    if tele is not None
+                    if tele is not None and not enrollment_only
                     else None
                 ),
                 on_enroll_end=(
                     (lambda ok, reason: tele.on_enroll_end(attempt, ok=ok, reason=reason))
-                    if tele is not None
+                    if tele is not None and not enrollment_only
                     else None
                 ),
                 enroll_debug=bool(getattr(args, "enroll_debug", False)),
                 speak_fn=enroll_speak,
                 profiler=profiler if profiler.enabled else None,
                 turn_phases=(run_mode != "passive"),
-                voice_enroll=enroll_voice,
+                auth_mode=run_mode,
+                voice_enroll=voice_callback,
+                pad_backend=pad_backend,
+                hypoc_worker=hypoc_worker,
             )
         finally:
             if display_loop is not None:
@@ -1817,13 +2325,52 @@ def run_session(
             )
         else:
             e2e_print(f"[FAIL] Live enroll: {msg}")
-        _reset_attempt(attempt, pad_buf, reason="enroll")
+        if not enrollment_only:
+            _reset_attempt(attempt, pad_buf, reason="enroll")
 
     _finished_sessions: dict[str, float] = {}
     _last_move_closer_t = -1e9
     _hit_max_attempts = False
     try:
-        while not interrupt.is_set:
+        if enrollment_only:
+            e2e_print(
+                f"[INFO] Enrollment-only ({hud_mode_display_label(run_mode)}): "
+                "live preview; E=enroll Q=quit (no auth inference)"
+            )
+            idle_session = LiveEnrollmentCapture(identity="—")
+            idle_session.last_status = "Press E to enroll"
+            while not interrupt.is_set:
+                if shutdown.window_closed_requests_quit(
+                    WINDOW, preview_window_closed(WINDOW)
+                ):
+                    break
+                ok, frame, _seq = unpack_camera_read(cap.read())
+                if not ok or frame is None:
+                    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                display = frame.copy()
+                draw_live_enroll_overlay(
+                    display,
+                    idle_session,
+                    elapsed_s=0.0,
+                    auth_mode=run_mode,
+                    hint_text="Press E to enroll, Q to quit",
+                )
+                cv2.imshow(WINDOW, display)
+                key = poll_key_code(20)
+                if shutdown.key_requests_quit(key):
+                    break
+                if key in (ord("e"), ord("E")):
+                    _try_live_enroll_key(key)
+        while not interrupt.is_set and not enrollment_only:
+            if getattr(cap, "end_of_stream", False) is True:
+                if attempt.final_at_utc:
+                    tele.ensure_finished(attempt)
+                else:
+                    attempt.last_reason = "input_end_of_stream"
+                    tele.abandon(attempt, attempt.last_reason)
+                _hit_max_attempts = True
+                shutdown.request_stop("input_end_of_stream")
+                break
             # Terminal phases: wait for R or quit
             if attempt.phase in (
                 E2EPhase.ACCEPT,
@@ -1856,23 +2403,57 @@ def run_session(
                     break
                 continue
 
-            if attempt.auth_mode == "random_voice" and attempt.phase == E2EPhase.AWAITING_CHALLENGE2:
+            if attempt.auth_mode in ("random_voice", "voice_only") and attempt.phase == E2EPhase.AWAITING_CHALLENGE2:
                 attempt.phase = E2EPhase.CHALLENGE2_RUNNING
                 binding = attempt.session_id
                 if display_loop is not None:
                     display_loop.suspend()
                 try:
-                    sentence = pick_challenge_sentence(attempt.expected_identity or "", used=attempt.c2_used_sentence_ids)
+                    from c2_voice import (
+                        forced_sentence_id_from_env,
+                        pick_b3_challenge_sentence,
+                        pick_challenge_sentence,
+                    )
+
+                    forced_sentence_id = forced_sentence_id_from_env()
+                    if forced_sentence_id is not None:
+                        attempt.c2_forced_sentence_id = forced_sentence_id
+                    use_s3_sentence = (
+                        attempt.rules_set != "baseline" or attempt.rules_shadow
+                    )
+                    if use_s3_sentence:
+                        sentence = pick_challenge_sentence(
+                            attempt.expected_identity or "", used=attempt.c2_used_sentence_ids
+                        )
+                    else:
+                        sentence = pick_b3_challenge_sentence(used=attempt.c2_used_sentence_ids)
+                    if attempt.recorder is not None:
+                        attempt.recorder.context['c2_sentence_id'] = sentence.id
+                        observer_call(attempt.recorder, "event", "c2_sentence_issued", sentence_id=sentence.id,
+                                      sentence=sentence.text, expected_identity=attempt.expected_identity)
+                    c2_rule_set: C2RuleSetRunConfig | None = None
+                    if rules_active_for_mode(attempt.auth_mode, attempt.rules_set):
+                        c2_rule_set = C2RuleSetRunConfig(
+                            rules=attempt.rules_set,
+                            shadow=attempt.rules_shadow,
+                        )
+                    attempt.c2_mic = session_c2_mic_label
                     result, _ = voice_runtime.run_utterance(
                         sentence, expected_user=attempt.expected_identity or "",
                         gallery=pipeline.enrollments, enrollment_index=pipeline.enrollment_index,
                         cap=cap, window=WINDOW, detector=detector, fasnet=fasnet, facenet=facenet,
                         poll_key=poll_key_code, stop_check=shutdown.stop_event.is_set,
                         preprocess=facenet_preprocess, min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                        rule_set=c2_rule_set,
+                        **({"record_observer": attempt.recorder} if attempt.recorder is not None else {}),
                     )
                     if binding != attempt.session_id:
                         result = replace(result, passed=False, fail_reason="stale_challenge_response")
-                    _finish_c2_attempt(attempt, result)
+                    if audio_injection is not None:
+                        attempt.audio_input_source = dict(audio_injection.input_source)
+                        if attempt.recorder is not None:
+                            attempt.recorder.current['audio_input_source'] = dict(audio_injection.input_source)
+                    _finish_c2_attempt(attempt, result, dual_verdict=voice_runtime._last_dual_verdict)
                 except Exception as exc:
                     _finish_c2_attempt(attempt, C2Result(fail_reason="capture_error", error=f"{type(exc).__name__}: {exc}"))
                 finally:
@@ -1882,7 +2463,7 @@ def run_session(
 
             # Launch Challenge 1 when required (never in passive mode)
             if (
-                attempt.auth_mode != "passive"
+                attempt.auth_mode not in ("passive", "voice_only")
                 and attempt.phase == E2EPhase.AWAITING_CHALLENGE1
             ):
                 attempt.phase = E2EPhase.CHALLENGE1_RUNNING
@@ -1905,6 +2486,17 @@ def run_session(
                             getattr(args, "c1_recenter_between_steps", False)
                         ),
                     )
+                    c1_rule_set: C1RuleSetRunConfig | None = None
+                    if rules_active_for_mode(attempt.auth_mode, attempt.rules_set):
+                        c1_rule_set = C1RuleSetRunConfig(
+                            rules=attempt.rules_set,
+                            shadow=attempt.rules_shadow,
+                            same_face_enabled=True,
+                            expected_identity=attempt.expected_identity,
+                            enrollment_index=pipeline.enrollment_index,
+                            enrollments=pipeline._enrollments,
+                            onnx_fwd=getattr(facenet, "_onnx_fwd", None),
+                        )
                     c1 = run_research_challenge1_interactive(
                         pipeline,
                         cap,
@@ -1917,10 +2509,15 @@ def run_session(
                         n_steps=int(getattr(args, "c1_steps", RESEARCH_C1_N_STEPS)),
                         instructions=attempt.c1_planned_instructions,
                         binding_session_id=issued_session_id,
+                        rule_set=c1_rule_set,
                         on_prompt=lambda i, n, d, seq: (
                             attempt.challenge_issued_utc.append(utc_now_iso()),
                             tele.on_challenge_prompt(attempt, i, n, d, seq),
+                            observer_call(attempt.recorder, "prompt", i, n, d, seq),
                         ),
+                        **({"record_observer": attempt.recorder,
+                            "on_step_done": lambda row: observer_call(attempt.recorder, "event", "c1_step_result", result=row)}
+                           if attempt.recorder is not None else {}),
                         continuity_probe=(
                             None
                             if getattr(args, "no_c1_continuity_diag", False)
@@ -1936,11 +2533,19 @@ def run_session(
                             )
                         ),
                     )
+                    _store_c1_dual_verdict(attempt, getattr(c1, "dual_verdict", None))
                 finally:
                     if display_loop is not None:
                         display_loop.resume()
                 attempt.c1_ms = round(float(c1.wall_ms), 1)
                 attempt.c1_step_results = list(c1.step_results)
+                observer_call(attempt.recorder, "event", "c1_result",
+                              passed=bool(c1.succeeded_gesture),
+                              fail_reason=c1.fail_reason.value if c1.fail_reason else "NONE",
+                              stale=c1_result_is_stale(binding_session_id=c1.binding_session_id,
+                                                       current_session_id=attempt.session_id),
+                              expected_identity=attempt.expected_identity,
+                              step_results=attempt.c1_step_results)
                 if c1_result_is_stale(
                     binding_session_id=c1.binding_session_id,
                     current_session_id=attempt.session_id,
@@ -1977,6 +2582,43 @@ def run_session(
                     attempt.phase = E2EPhase.DENY
                     attempt.last_decision = E2EDecision.DENY
                     attempt.last_reason = "challenge1_cancelled"
+                    _mark_session_final_decision(attempt)
+                    continue
+                if (
+                    attempt.auth_mode == "random"
+                    and attempt.rules_set == "baseline"
+                    and not attempt.rules_shadow
+                ):
+                    dv = getattr(c1, "dual_verdict", None)
+                    b2_ok = attempt.verdict_b2 == VERDICT_ACCEPT or (
+                        dv is not None and getattr(dv, "verdict_b2", "") == VERDICT_ACCEPT
+                    )
+                    if attempt.pre_c1_hard_deny_reason:
+                        attempt.phase = E2EPhase.DENY
+                        attempt.last_decision = E2EDecision.DENY
+                        attempt.last_reason = f"pre_c1_{attempt.pre_c1_hard_deny_reason}"
+                    elif b2_ok:
+                        attempt.phase = E2EPhase.ACCEPT
+                        attempt.last_decision = E2EDecision.ACCEPT
+                        attempt.last_reason = (
+                            attempt.verdict_b2_reason
+                            or "challenge1_b2_ok"
+                        )
+                    else:
+                        attempt.phase = E2EPhase.DENY
+                        attempt.last_decision = E2EDecision.DENY
+                        attempt.last_reason = (
+                            attempt.verdict_b2_reason
+                            or f"challenge1_failed:{fail}"
+                        )
+                    _mark_session_final_decision(attempt)
+                    continue
+                if attempt.rules_shadow and gesture_ok and attempt.plus_first_fail_reason:
+                    # 12-11 review: shadow let the turn continue for B2; S2+ still denies
+                    # on its own rule (e.g. wrong direction) that fired first.
+                    attempt.phase = E2EPhase.DENY
+                    attempt.last_decision = E2EDecision.DENY
+                    attempt.last_reason = f"challenge1_failed:{attempt.plus_first_fail_reason}"
                     _mark_session_final_decision(attempt)
                     continue
                 route = route_after_challenge1(
@@ -2068,6 +2710,11 @@ def run_session(
                     real_avg: float | None = None
                     spoof_c: float | None = None
                     fas_err: str | None = None
+                    record_diag = None
+                    record_match = None
+                    record_pose = None
+                    record_recenter_fas = None
+                    small_face_frame = False
 
                     collecting = attempt.phase in (
                         E2EPhase.COLLECTING_PAD,
@@ -2107,11 +2754,14 @@ def run_session(
                             )
                             yaw_now = float(pose.yaw) if pose is not None else None
                             # Live FasNet for HUD only — not entered into PAD buffer.
-                            with profiler.stage("fasnet"):
-                                fas = fasnet.analyze_full_frame(frame, f0.bbox)
-                            attempt.live_fasnet_class = fas.predicted_class.value
-                            attempt.live_fasnet_real = fas.real_score_avg
-                            attempt.live_fasnet_spoof = fas.spoof_score_combined
+                            record_pose = pose
+                            if pad_backend == "fasnet":
+                                with profiler.stage("fasnet"):
+                                    fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                                record_recenter_fas = fas
+                                attempt.live_fasnet_class = fas.predicted_class.value
+                                attempt.live_fasnet_real = fas.real_score_avg
+                                attempt.live_fasnet_spoof = fas.spoof_score_combined
                         if post_c1_recenter is None:
                             post_c1_recenter = PostC1RecenterTracker(
                                 config=recenter_cfg
@@ -2188,11 +2838,15 @@ def run_session(
                         and face_decision == "FACE_OK"
                         and face_count == 1
                         and det.faces
+                        and not getattr(args, "no_move_closer", False)
                         and face_too_small_for_enroll(det)
                     ):
                         # Too far (same interocular gate as enrollment): no
                         # decision on a small face; restart the window and ask
-                        # the person to come closer.
+                        # the person to come closer. 12-11: the frame itself is
+                        # excluded from PAD (it used to reach the PAD block below
+                        # and submit Hyp-OC with a stale/unbound f0 crop).
+                        small_face_frame = True
                         if pad_buf.n_frames() > 0:
                             pad_buf.reset()
                             attempt.distances_in_window.clear()
@@ -2210,15 +2864,16 @@ def run_session(
                         f0 = det.faces[0]
                         box_xyxy = (int(f0.x1), int(f0.y1), int(f0.x2), int(f0.y2))
                         # FasNet on full frame (native crops) - always for PAD.
-                        with profiler.stage("fasnet"):
-                            fas = fasnet.analyze_full_frame(frame, f0.bbox)
-                        fas_err = fas.error
-                        fas_class = fas.predicted_class.value
-                        real_avg = fas.real_score_avg
-                        spoof_c = fas.spoof_score_combined
-                        attempt.live_fasnet_class = fas_class
-                        attempt.live_fasnet_real = real_avg
-                        attempt.live_fasnet_spoof = spoof_c
+                        if pad_backend == "fasnet":
+                            with profiler.stage("fasnet"):
+                                fas = fasnet.analyze_full_frame(frame, f0.bbox)
+                            fas_err = fas.error
+                            fas_class = fas.predicted_class.value
+                            real_avg = fas.real_score_avg
+                            spoof_c = fas.spoof_score_combined
+                            attempt.live_fasnet_class = fas_class
+                            attempt.live_fasnet_real = real_avg
+                            attempt.live_fasnet_spoof = spoof_c
 
                         # Research fail-closed FaceNet evidence.
                         # Default/opencv: DeepFace conf<=0 fallback never enters
@@ -2232,6 +2887,7 @@ def run_session(
                             if _lm is not None
                             else None
                         )
+                        record_pose = pose
                         preprocess_mode = str(
                             getattr(args, "facenet_preprocess", "opencv")
                         ).strip().lower()
@@ -2325,6 +2981,7 @@ def run_session(
                                 threshold=MATCH_THRESHOLD,
                                 enrollment_index=pipeline.enrollment_index,
                             )
+                            record_match = match
                             if match.best_distance is not None:
                                 hit = nearest_gallery_hit(
                                     emb, pipeline.enrollment_index
@@ -2479,6 +3136,7 @@ def run_session(
                                             )
                                         )
                                         attempt.facenet_eval_diags.append(diag)
+                                        record_diag = dict(diag)
                                         attempt.log(
                                             f"FACENET_EVAL frame=#{frame_seq} "
                                             f"window=#{attempt.window_index} "
@@ -2547,7 +3205,7 @@ def run_session(
                         attempt.live_fasnet_spoof = None
                         attempt.last_evidence_freshness = "no_face"
 
-                    if collecting:
+                    if collecting and not small_face_frame:
                         with profiler.stage("pad_decision"):
                             row = eval_from_observation(
                                 face_decision=face_decision,
@@ -2561,7 +3219,37 @@ def run_session(
                                 and fas_class == FasNetClass.ERROR.value
                             ):
                                 row["fasnet_native_class"] = "ERROR"
+                            row.update(pad_backend=pad_backend, pad_hypoc=None,
+                                       pad_hypoc_threshold=hypoc_threshold, perf_t=now)
+                            if hypoc_worker is not None and face_decision == "FACE_OK" and face_count == 1:
+                                source_binding = observer_call(attempt.recorder, "binding")
+                                callback = (lambda result, binding=source_binding:
+                                            observer_call(attempt.recorder, "hypoc_score", result, binding))
+                                hypoc_worker.submit(frame, (f0.x1, f0.y1, f0.x2-f0.x1, f0.y2-f0.y1),
+                                                     now, row, pad_buf.scope, callback)
+                            running = pad_buf.decide_current()
+                            row['pad_hypoc_median'] = running.median_real if pad_backend == "hypoc" else None
                             n_before = pad_buf.n_frames()
+                            if attempt.recorder is not None:
+                                record_t0 = pad_buf.window_t0_perf if pad_buf.window_t0_perf is not None else now
+                                if record_t0 != attempt.recorder.current_window:
+                                    record_prefix_diags = attempt.facenet_eval_diags[:-1] if record_diag is not None else attempt.facenet_eval_diags
+                                    record_prefix_distances = attempt.distances_in_window[:-1] if record_diag is not None else attempt.distances_in_window
+                                    observer_call(attempt.recorder, "window", record_t0,
+                                                  continuity_prefix=list(record_prefix_diags),
+                                                  identity_prefix=list(record_prefix_distances))
+                                record_faces = det.faces if face_count == 1 else []
+                                rf = record_faces[0] if record_faces else None
+                                observer_call(attempt.recorder, "evaluation", row,
+                                    bbox=[float(rf.x1), float(rf.y1), float(rf.x2-rf.x1), float(rf.y2-rf.y1)] if rf else None,
+                                    yaw=getattr(record_pose, 'yaw', None), pitch=getattr(record_pose, 'pitch', None),
+                                    perf_t=now, frame_seq=frame_seq, window_id=record_t0,
+                                    facenet_diag=record_diag, facenet_l2=getattr(record_match, 'best_distance', None),
+                                    matched_id=getattr(record_match, 'best_identity_candidate', None),
+                                    gallery_distances=getattr(record_match, 'distances', None),
+                                    identity_usable=record_diag is not None,
+                                    unsupported_pose_count=attempt.unsupported_pose_count,
+                                    other_invalid_count=attempt.other_invalid_count)
                             win = pad_buf.add(perf_t=now, eval_row=row)
                             if win is not None:
                                 _apply_pad_route(
@@ -2579,6 +3267,12 @@ def run_session(
                                     f"(post_c1={attempt.post_challenge1})"
                                 )
 
+                    elif attempt.recorder is not None:
+                        observer_call(attempt.recorder, "models",
+                                      dict(detection=det, fasnet=record_recenter_fas, identity=None),
+                                      yaw=getattr(record_pose, 'yaw', None),
+                                      pitch=getattr(record_pose, 'pitch', None))
+
                 with profiler.stage("hud_imshow"):
                     _publish_hud(frame_ok=True, perf_now=now, frame=frame)
 
@@ -2588,12 +3282,18 @@ def run_session(
         if not shutdown._reason:
             shutdown._reason = interrupt.signal_reason() or "session_finally"
         shutdown.run_shutdown(ROBOT_STEP_BUDGET_S)
+        observer_call(attempt.recorder, "finish",
+                      _val_decision(attempt.last_decision) if attempt.final_at_utc else FINAL_INCOMPLETE,
+                      attempt.last_reason)
+        observer_call(attempt.recorder, "close")
         attempt.log(
             f"session end phase={attempt.phase.value} "
             f"decision={attempt.last_decision.value} reason={attempt.last_reason}"
         )
         if profiler.enabled:
             print(profiler.report(), file=sys.stderr)
+    if enrollment_only:
+        return 0
     if int(getattr(args, "max_attempts", 0) or 0) > 0 and not _hit_max_attempts:
         return EXIT_USER_QUIT  # user closed early: protocol wrapper stops
     return 0
@@ -2607,15 +3307,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         )
     )
     def _parse_camera(value: str) -> str | int:
+        if value.startswith("file:"):
+            if not value[5:]:
+                raise argparse.ArgumentTypeError("file: requires a path")
+            return value
         if str(value).strip().lower() == "robot":
             return "robot"
         return int(value)
+
+    p.add_argument("--no-move-closer", action="store_true",
+                   help="Research: score small/far faces normally instead of restarting the "
+                        "window with 'move closer' (default off = current behaviour)")
+    p.add_argument("--file-loop", action="store_true",
+                   help="Loop --camera file: input instead of ending at EOF")
+    p.add_argument("--record-dir", type=Path, default=None,
+                   help="Observer-only per-attempt recording directory (off by default)")
 
     p.add_argument(
         "--camera",
         type=_parse_camera,
         default=0,
-        help="Webcam index (default 0) or 'robot' with --robot-ip",
+        help="Webcam index (default 0), 'robot', or file:<video/JPEG-directory>",
     )
     p.add_argument(
         "--robot-ip",
@@ -2690,10 +3402,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable Challenge 1 spoken instructions",
     )
+    audio = p.add_mutually_exclusive_group()
+    audio.add_argument('--c2-audio-file', type=Path, help='Opt-in C2 WAV/MP4 capture source')
+    audio.add_argument('--c2-audio-dir', type=Path, help='Opt-in sentence-id WAV/MP4 directory')
+    p.add_argument('--c2-audio-fallback', type=Path, help='Fallback audio for missing sentence-id file')
     p.add_argument("--c2-assets", type=Path, default=C2_ASSETS, help="Local C2 model directory")
     p.add_argument("--c2-device", choices=["auto", "cuda", "cpu"], default="auto", help="C2 ASR device")
     p.add_argument("--c2-asr-model", choices=["small.en", "base.en"], default="small.en", help="Local C2 ASR model")
-    p.add_argument("--c2-mic", type=int, default=None, help="C2 microphone device index")
+    p.add_argument(
+        "--c2-mic",
+        dest="c2_mic",
+        type=_parse_c2_mic_cli,
+        default=argparse.SUPPRESS,
+        help="C2 microphone: laptop device index, or 'robot' for the Yanshee mic (needs --robot-ip). "
+        "Omitted: robot mic when --camera robot, else default laptop input.",
+    )
+    p.add_argument("--enroll-asr-debug-dir", type=Path, default=None,
+                   help="Opt-in local directory for enrollment ASR alignment diagnostics")
     p.add_argument(
         "--max-attempts",
         type=int,
@@ -2702,14 +3427,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mode",
-        choices=["challenge", "passive", "active", "fixed", "random", "random_voice"],
+        choices=["challenge", "passive", "active", "fixed", "random", "random_voice", "voice_only"],
         default="challenge",
         help=(
             "Research comparison: passive = no Challenge 1; fixed = Challenge 1 "
             "every session, fixed LEFT[/RIGHT]; random = C1 required before acceptance; "
-            "random_voice = C1 then voice if still uncertain; challenge/active = legacy "
+            "random_voice = C1 then voice if still uncertain; voice_only = voice required, no C1; "
+            "challenge/active = legacy "
             "(Challenge 1 only when PAD/identity UNCERTAIN)"
         ),
+    )
+    p.add_argument(
+        "--rules",
+        choices=("plus", "baseline"),
+        default="plus",
+        help="S2 head-turn rule set: plus (default, ours) or baseline (B2 paper-only)",
+    )
+    p.add_argument(
+        "--shadow",
+        action="store_true",
+        help="With --mode random: run S2+ live path for recording while logging B2 and S2+ verdicts",
+    )
+    p.add_argument(
+        "--enrollment-only",
+        action="store_true",
+        help="Camera preview and live enrollment only (no PAD/FaceNet auth loop)",
     )
     add_attempt_log_cli_args(p)  # --label, --attempt-log-dir
     add_session_research_cli_args(p)
@@ -2866,6 +3608,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Draw HUD on a background display thread (default: main thread)",
     )
+    p.add_argument("--pad-backend", choices=("hypoc", "fasnet"), default=None,
+                   help="PAD backend (CLI overrides VIGIL_PAD_BACKEND; default hypoc)")
     return p
 
 
@@ -2873,6 +3617,7 @@ def main(argv: list[str] | None = None) -> int:
     install_crash_trace_logging()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    apply_post_parse_defaults(args)
     if handle_live_clear_cli(args):
         return 0
     interrupt = InterruptFlag()

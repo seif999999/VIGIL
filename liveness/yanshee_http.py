@@ -186,7 +186,7 @@ class YansheeHttpClient:
                 return
             _VERSIONS_OPTIONAL_PROBE_DONE = True
             if params is None:
-                params = {"type": "soft"}
+                params = {"type": "core"}
         resp, err = self.request_ex(
             "GET",
             path,
@@ -360,7 +360,7 @@ def detect_tts_format(client: YansheeHttpClient) -> TtsFormat | None:
             file=sys.stderr,
         )
         return None
-    client.log_optional_get("devices/versions", "versions", params={"type": "soft"})
+    client.log_optional_get("devices/versions", "versions", params={"type": "core"})
     stamp = int(time.time() * 1000)
     for fmt, put_fn in (
         ("simple", client.put_tts_simple),

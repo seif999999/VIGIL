@@ -345,6 +345,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             patch.object(mod, "WebotsPreviewSender", side_effect=spy) as ctor,
         ):
             t0 = time.perf_counter()
+            args.pad_backend = 'fasnet'  # legacy fake-model runner path
             code = mod.run_session(args, interrupt)
             elapsed = time.perf_counter() - t0
         return code, reads["n"], created, ctor, elapsed

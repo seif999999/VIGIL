@@ -40,6 +40,13 @@ def _decode_jpeg_from_buffer(
     return frame, frame is not None
 
 
+# A frame older than this is stale (frozen stream): read() reports no frame so
+# callers fail closed (face_lost / window restart) instead of re-scoring it.
+MJPEG_STALE_FRAME_S = 1.0
+# No new decoded frame for this long while connected -> drop and reconnect.
+MJPEG_STALL_RECONNECT_S = 2.0
+
+
 class _MjpegReader:
     def __init__(
         self,
@@ -54,6 +61,9 @@ class _MjpegReader:
         self._lock = threading.Lock()
         self._frame: Any | None = None
         self._ok = False
+        self._frame_t = 0.0
+        self._frame_id = 0
+        self._stall_warned = False
         self._thread = threading.Thread(
             target=self._loop, name="yanshee-mjpeg-reader", daemon=True
         )
@@ -74,28 +84,48 @@ class _MjpegReader:
                     if interruptible_sleep(0.2, self._stop):
                         return
                     continue
+                connected_t = time.monotonic()
                 for chunk in resp.iter_content(chunk_size=2048):
                     if self._stop.is_set():
                         resp.close()
                         return
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    frame, got = _decode_jpeg_from_buffer(buf, stop=self._stop)
-                    if got and frame is not None:
-                        with self._lock:
-                            self._frame = frame
-                            self._ok = True
+                    if chunk:
+                        buf.extend(chunk)
+                        frame, got = _decode_jpeg_from_buffer(buf, stop=self._stop)
+                        if got and frame is not None:
+                            with self._lock:
+                                self._frame = frame
+                                self._ok = True
+                                self._frame_t = time.monotonic()
+                                self._frame_id += 1
+                            self._stall_warned = False
+                    last_good = max(self._frame_t, connected_t)
+                    if time.monotonic() - last_good > MJPEG_STALL_RECONNECT_S:
+                        if not self._stall_warned:
+                            print("[WARN] Robot camera stream stalled; reconnecting.",
+                                  file=sys.stderr, flush=True)
+                            self._stall_warned = True
+                        buf.clear()
+                        break
                 resp.close()
             except Exception:  # noqa: BLE001
                 if interruptible_sleep(0.2, self._stop):
                     return
 
-    def read_copy(self) -> tuple[bool, Any | None]:
+    def read_copy(self, after_id: int = -1) -> tuple[bool, Any | None, int]:
+        """Return (ok, frame, frame_id); no frame if stale or not newer than ``after_id``."""
         with self._lock:
             if self._frame is None:
-                return False, None
-            return self._ok, self._frame.copy()
+                return False, None, 0
+            if time.monotonic() - self._frame_t > MJPEG_STALE_FRAME_S:
+                return False, None, self._frame_id
+            if self._frame_id <= after_id:
+                return False, None, self._frame_id
+            return self._ok, self._frame.copy(), self._frame_id
+
+    def has_had_frame(self) -> bool:
+        with self._lock:
+            return self._frame is not None
 
     def join(self, timeout_s: float = 1.0) -> None:
         self._thread.join(timeout=timeout_s)
@@ -121,6 +151,7 @@ class YansheeRobotCapture:
         self._reconnect_delay_s = float(reconnect_delay_s)
         self._stop = stop_event or threading.Event()
         self._released = False
+        self._last_id = 0
         self._reader = _MjpegReader(stream_url, stop=self._stop)
 
     def isOpened(self) -> bool:  # noqa: N802
@@ -129,12 +160,21 @@ class YansheeRobotCapture:
     def read(self) -> tuple[bool, Any]:
         if self._released or self._stop.is_set():
             return False, None
-        ok, frame = self._reader.read_copy()
+        # Each decoded robot frame is returned once; repeats/stale frames read as "no frame",
+        # so LatestFrameReader sequence numbers only advance on genuinely new images.
+        ok, frame, fid = self._reader.read_copy(self._last_id)
         if ok and frame is not None:
+            self._last_id = fid
             return True, frame
+        if self._reader.has_had_frame():
+            # Not newer yet, or stalled stream: the reader thread reconnects itself.
+            return False, None
         if not self._released and not self._stop.is_set():
             if self._reconnect():
-                return self._reader.read_copy()
+                ok, frame, fid = self._reader.read_copy(self._last_id)
+                if ok and frame is not None:
+                    self._last_id = fid
+                    return True, frame
         return False, None
 
     def _reconnect(self) -> bool:
@@ -189,7 +229,7 @@ def open_yanshee_robot_camera(
         client.require_battery_reachable()
     except RuntimeError as exc:
         raise RuntimeError(f"Yanshee API unreachable: {exc}") from exc
-    client.log_optional_get("devices/versions", "versions", params={"type": "soft"})
+    client.log_optional_get("devices/versions", "versions", params={"type": "core"})
 
     active, existing_url = client.probe_mjpeg_active()
     opened_by_us = False

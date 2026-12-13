@@ -60,6 +60,8 @@ class Challenge1FailReason(str, enum.Enum):
     LIVENESS_ERROR = "LIVENESS_ERROR"
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
     CANCELLED = "CANCELLED"
+    B2_FACE_CHANGED = "B2_FACE_CHANGED"
+    PLUS_FACE_CHANGED = "PLUS_FACE_CHANGED"
 
 
 ALL_DIRECTIONS: tuple[HeadDirection, ...] = (
@@ -104,6 +106,8 @@ class Challenge1Config:
     # When True (production default), step timeout starts at INSTRUCT.
     # Research E2E sets False so TTS can finish before the move window opens.
     start_timer_on_instruct: bool = True
+    # B2 paper baseline: no immediate fail on opposite / cross-axis motion (A15/A16).
+    fail_on_wrong_direction: bool = True
 
 
 @dataclass
@@ -331,7 +335,7 @@ class Challenge1Session:
                 self._step.direction, d_yaw, d_pitch, thr
             )
             self._last_progress = max(0.0, progress)
-            if wrong:
+            if wrong and self.config.fail_on_wrong_direction:
                 self._fail(Challenge1FailReason.WRONG_DIRECTION)
                 return self.phase
             if progress >= 0.35:

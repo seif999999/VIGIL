@@ -17,7 +17,29 @@ FINAL_ACCEPT = "ACCEPT"
 FINAL_INCOMPLETE = "INCOMPLETE"
 
 MODES_ORDER: tuple[str, ...] = ("passive", "random", "random_voice", "fixed", "challenge")
-PRESENTATION_ATTACKS: tuple[str, ...] = ("print", "replay", "phone", "mask", "other", "photo_live_reader", "replay_voice")
+PRESENTATION_ATTACKS: tuple[str, ...] = (
+    "print",
+    "moving_print",
+    "replay",
+    "phone",
+    "mask",
+    "other",
+    "photo_live_reader",
+    "replay_voice",
+    "head_turn_replay",
+    "deepfake_screen",
+)
+# Genuine user deliberately doing the wrong thing; acceptance = control failure.
+# Reported separately, never part of APCER/ACER.
+CONTROL_TYPES: tuple[str, ...] = (
+    "control_wrong_direction",
+    "control_wrong_sentence",
+    "control_other_reader",
+    "control_replay_voice_live_face",
+)
+INJECTION_TYPES: tuple[str, ...] = (
+    "inject_genuine_replay", "inject_deepfake", "inject_faceswap", "inject_lipsync",
+)
 ATTACK_UNENROLLED = "unenrolled"
 BONA_FIDE_ATTACK = "none"
 
@@ -140,6 +162,8 @@ def compute_condition_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         BONA_FIDE_ATTACK: 0,
         ATTACK_UNENROLLED: 0,
         **{t: 0 for t in PRESENTATION_ATTACKS},
+        **{t: 0 for t in CONTROL_TYPES},
+        **{t: 0 for t in INJECTION_TYPES},
     }
     for r in complete:
         at = _attack_type(r)
@@ -187,6 +211,16 @@ def compute_condition_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             acer_lo = (apcer_max_lo + bpcer["ci_lo"]) / 2.0
         if apcer_max_hi is not None and bpcer["ci_hi"] is not None:
             acer_hi = (apcer_max_hi + bpcer["ci_hi"]) / 2.0
+
+    control_accept: dict[str, dict[str, Any]] = {}
+    for ctl in CONTROL_TYPES:
+        group = [r for r in complete if _attack_type(r) == ctl]
+        control_accept[ctl] = _rate_entry(sum(1 for r in group if _is_accept(r)), len(group))
+
+    injection_accept = {}
+    for kind in INJECTION_TYPES:
+        group = [r for r in complete if _attack_type(r) == kind]
+        injection_accept[kind] = _rate_entry(sum(_is_accept(r) for r in group), len(group))
 
     unenrolled = [r for r in complete if _attack_type(r) == ATTACK_UNENROLLED]
     ue_n = len(unenrolled)
@@ -260,6 +294,8 @@ def compute_condition_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "n_complete": complete_n,
         "counts": counts,
         "apcer": apcer,
+        "control_accept": control_accept,
+        "injection_accept_rate": injection_accept,
         "apcer_max": {
             "type": apcer_max_type,
             "rate": apcer_max_rate,
@@ -315,6 +351,9 @@ def print_condition_table(mode: str, metrics: dict[str, Any]) -> None:
     print("counts (complete only):")
     for key in (BONA_FIDE_ATTACK, *PRESENTATION_ATTACKS, ATTACK_UNENROLLED):
         print(f"  {key}: {metrics['counts'].get(key, 0)}")
+    print("Injection acceptance (excluded from APCER/ACER):")
+    for kind in INJECTION_TYPES:
+        print(f"  {kind}: {_fmt_rate(metrics['injection_accept_rate'][kind])}")
     print("APCER by attack type (presentation only; unenrolled excluded):")
     for atk in PRESENTATION_ATTACKS:
         print(f"  {atk}: {_fmt_rate(metrics['apcer'][atk])}")
@@ -401,8 +440,12 @@ def metrics_to_csv_rows(mode: str, metrics: dict[str, Any]) -> list[dict[str, st
             add('c2_timing_ms_mean', value, subgroup=key)
         for reason, count in c2['fail_reason_counts'].items():
             add('c2_fail_reason_count', count, subgroup=reason)
-    for key in (BONA_FIDE_ATTACK, *PRESENTATION_ATTACKS, ATTACK_UNENROLLED):
+    for key in (BONA_FIDE_ATTACK, *PRESENTATION_ATTACKS, ATTACK_UNENROLLED, *CONTROL_TYPES, *INJECTION_TYPES):
         add("count", metrics["counts"].get(key, 0), subgroup=key)
+    for kind in INJECTION_TYPES:
+        add("injection_accept_rate", None, subgroup=kind, entry=metrics["injection_accept_rate"][kind])
+    for ctl in CONTROL_TYPES:
+        add("control_accept_rate", None, subgroup=ctl, entry=metrics["control_accept"][ctl])
     for atk in PRESENTATION_ATTACKS:
         add("apcer", None, subgroup=atk, entry=metrics["apcer"][atk])
     add(
