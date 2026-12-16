@@ -65,6 +65,8 @@ SESSION_RECORD_KEYS: tuple[str, ...] = (
     "pre_c1_hard_deny_reason",
     "post_c1_pad_median",
     "identity_median_l2",
+    "identity_backend",
+    "identity_median_dist",
     "matched_id",
     "reset_events",
     "labels",
@@ -283,6 +285,12 @@ def build_session_attempt_record(
             else ""
         ),
         "identity_median_l2": _round(med_l2, 4),
+        "identity_backend": str(getattr(attempt, "identity_backend", "") or ""),
+        "identity_median_dist": (
+            _round(med_l2, 4)
+            if str(getattr(attempt, "identity_backend", "") or "") == "arcface"
+            else ""
+        ),
         "matched_id": str(getattr(ident, "best_identity", None) or ""),
         "reset_events": list(getattr(attempt, "session_reset_events", []) or []),
         "labels": asdict(labels),

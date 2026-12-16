@@ -93,12 +93,22 @@ def gallery_matrices_for_same_face(
 def nearest_gallery_identity(
     embedding: np.ndarray,
     matrices: Mapping[str, np.ndarray],
+    *,
+    metric: str = "l2",
 ) -> tuple[str | None, float]:
     q = np.asarray(embedding, dtype=np.float64).reshape(-1)
     best_id: str | None = None
     best_d = math.inf
+    if metric == "cosine":
+        n = float(np.linalg.norm(q))
+        if n >= 1e-12:
+            q = q / n
     for ident, mat in matrices.items():
-        d = float(np.linalg.norm(np.asarray(mat, dtype=np.float64) - q, axis=1).min())
+        m = np.asarray(mat, dtype=np.float64)
+        if metric == "cosine":
+            d = float(1.0 - np.max(m @ q))
+        else:
+            d = float(np.linalg.norm(m - q, axis=1).min())
         if d < best_d:
             best_d, best_id = d, str(ident)
     return best_id, best_d
@@ -112,13 +122,17 @@ def same_face_fail_reason(
     reason_b2: str = REASON_B2_FACE_CHANGED,
     reason_plus: str = REASON_PLUS_FACE_CHANGED,
     for_b2: bool,
+    same_face_max: float = SAME_FACE_L2_MAX,
+    distance_metric: str = "l2",
 ) -> str | None:
     if embedding is None:
         return None
     if not expected_identity:
         return reason_b2 if for_b2 else reason_plus
-    nn_id, nn_l2 = nearest_gallery_identity(embedding, matrices)
-    if nn_id != str(expected_identity) or nn_l2 >= SAME_FACE_L2_MAX:
+    nn_id, nn_l2 = nearest_gallery_identity(
+        embedding, matrices, metric=distance_metric
+    )
+    if nn_id != str(expected_identity) or nn_l2 >= float(same_face_max):
         return reason_b2 if for_b2 else reason_plus
     return None
 
@@ -437,11 +451,20 @@ class C1OnlineVerdictTracker:
         hold_ms: float = 400.0,
         step_timer_t0: float = 0.0,
         clock: Callable[[], float] = float,
+        same_face_max: float = SAME_FACE_L2_MAX,
+        distance_metric: str = "l2",
+        gallery_matrices: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self._direction = direction
         self._expected = expected_identity
-        self._matrices = gallery_matrices_for_same_face(
-            enrollment_index, enrollments, expected_identity
+        self._same_face_max = float(same_face_max)
+        self._distance_metric = str(distance_metric)
+        self._matrices = (
+            dict(gallery_matrices)
+            if gallery_matrices is not None
+            else gallery_matrices_for_same_face(
+                enrollment_index, enrollments, expected_identity
+            )
         )
         self._same_face = same_face_enabled
         self._shadow = shadow
@@ -492,10 +515,20 @@ class C1OnlineVerdictTracker:
             self._track_plus_only(fr)
         if self._same_face:
             b2 = same_face_fail_reason(
-                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=True
+                embedding,
+                expected_identity=self._expected,
+                matrices=self._matrices,
+                for_b2=True,
+                same_face_max=self._same_face_max,
+                distance_metric=self._distance_metric,
             )
             pl = same_face_fail_reason(
-                embedding, expected_identity=self._expected, matrices=self._matrices, for_b2=False
+                embedding,
+                expected_identity=self._expected,
+                matrices=self._matrices,
+                for_b2=False,
+                same_face_max=self._same_face_max,
+                distance_metric=self._distance_metric,
             )
             self._plus_bad_run = self._plus_bad_run + 1 if pl else 0
             if b2:

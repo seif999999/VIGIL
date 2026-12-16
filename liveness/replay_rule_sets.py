@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from evaluate_sessions import PRESENTATION_ATTACKS, wilson_interval
+from identity_switch import identity_backend_from_meta, normalize_identity_backend
 from live_enrollment import DEFAULT_LIVE_ENROLLMENTS_PATH
 from robot_mic import OPEN_GUARD_S
 from session_research_log import validate_attack_type
@@ -450,6 +451,12 @@ def runner_options(meta: dict) -> tuple[list[str], list[str]]:
     c1_steps = meta.get("c1_steps")
     if c1_steps in (1, 2, "1", "2"):
         argv.extend(["--c1-steps", str(int(c1_steps))])
+    ib = identity_backend_from_meta(meta)
+    if ib is not None:
+        argv.extend(["--identity-backend", ib])
+    else:
+        argv.extend(["--identity-backend", normalize_identity_backend(None)])
+        notes.append("identity_backend=arcface (default)")
     return argv, notes
 
 
