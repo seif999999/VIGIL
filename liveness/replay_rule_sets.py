@@ -406,6 +406,12 @@ def dedup_frames(
     out_dir.mkdir(parents=True)
     with timing.open(encoding="utf-8-sig", newline="") as fh:
         rows_in = list(csv.DictReader(fh))
+    # Neck-probe frames are recorded for the servo sweep only. Drop them so a
+    # replay scores the same PAD/challenge frames, with their original timestamps.
+    rows_in = [
+        row for row in rows_in
+        if (row.get("phase") or "").strip() != "NECK_PROBE"
+    ]
     total = len(rows_in)
     kept_rows: list[dict[str, str]] = []
     last_bytes: bytes | None = None

@@ -214,6 +214,12 @@ from session_shutdown import (
     opencv_ui_is_closed,
 )
 from yanshee_http import YansheeHttpClient
+from neck_probe import (
+    NeckProbeController,
+    neck_probe_blocks_auth,
+    service_neck_probe,
+    start_neck_probe_after_center,
+)
 from yanshee_neck_center import YansheeNeckCenter
 from webots_decision_sender import DEFAULT_PORT as WEBOTS_DEFAULT_PORT
 from webots_decision_sender import WebotsDecisionSender
@@ -1291,11 +1297,10 @@ def _reset_attempt(
     )
     if tele is not None:
         nc = getattr(attempt, "neck_center", None)
+        hold = bool(getattr(tele, "_event_hold", False))
         if nc is not None:
-            nc.before_attempt_start(
-                attempt,
-                telemetry_hold=bool(getattr(tele, "_event_hold", False)),
-            )
+            nc.before_attempt_start(attempt, telemetry_hold=hold)
+        start_neck_probe_after_center(attempt, telemetry_hold=hold)
         tele.start(attempt)
 
 
@@ -2123,6 +2128,14 @@ def run_session(
         attempt.audio_input_source = audio_injection.description()
     _init_attempt_session(attempt)
     attempt.neck_center = YansheeNeckCenter.maybe_create(args)
+    attempt.neck_probe = NeckProbeController.maybe_create(args)
+    if attempt.neck_probe is not None:
+        probe_client = (
+            attempt.neck_center.client
+            if attempt.neck_center is not None
+            else YansheeHttpClient(require_robot_ip(args, context="--neck-probe"))
+        )
+        attempt.neck_probe.bind(probe_client, stop=shutdown.stop_event)
     if robot_voice is not None:
         set_robot_speech_backend(
             lambda text, blocking=False: robot_voice.user_speak(
@@ -2569,6 +2582,7 @@ def run_session(
                 if key in (ord("e"), ord("E")):
                     _try_live_enroll_key(key)
         while not interrupt.is_set and not enrollment_only:
+            service_neck_probe(attempt, pad_buf)
             if getattr(cap, "end_of_stream", False) is True:
                 if attempt.final_at_utc:
                     tele.ensure_finished(attempt)
@@ -2922,6 +2936,11 @@ def run_session(
                 if is_fresh:
                     last_camera_seq = cam_seq
                 now = time.perf_counter()
+                if neck_probe_blocks_auth(attempt):
+                    # Recorded already (phase NECK_PROBE). Do not open the PAD window.
+                    profiler.set_auth_window_active(False)
+                    _publish_hud(frame_ok=True, perf_now=now, frame=frame)
+                    continue
                 auth_collecting = attempt.phase in (
                     E2EPhase.COLLECTING_PAD,
                     E2EPhase.COLLECTING_POST_C1_PAD,
@@ -3669,6 +3688,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-robot-center-head",
         action="store_true",
         help="Disable automatic NeckLR centering at each attempt start",
+    )
+    p.add_argument(
+        "--neck-probe",
+        action="store_true",
+        help=(
+            "Data-only NeckLR sweep before each PAD window. Active only with "
+            "--camera robot (default off). Records phase NECK_PROBE and does "
+            "not feed those frames to PAD, identity, or challenge logic."
+        ),
     )
     p.add_argument(
         "--profile",

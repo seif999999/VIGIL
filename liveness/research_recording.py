@@ -113,9 +113,13 @@ class AttemptRecorder:
         state = self._state()
         values = asdict(labels)
         with self.lock:
-            self.base_meta['labels'] = values
+            self.base_meta['labels'] = dict(values)
             if not state['finished']:
-                state['labels'] = dict(values)
+                merged = dict(values)
+                probe_meta = state.get('neck_probe')
+                if probe_meta:
+                    merged['neck_probe'] = dict(probe_meta)
+                state['labels'] = merged
 
     def window(self, t0, *, continuity_prefix=(), identity_prefix=()):
         if t0 != self.current_window:
@@ -146,7 +150,9 @@ class AttemptRecorder:
             state['last_perf'] = now
         # Keep a raw snapshot because C1 draws its HUD directly onto the frame.
         snapshot = frame.copy()
-        phase = str(getattr(self.attempt.phase, 'value', self.attempt.phase))
+        from neck_probe import phase_label_for_recording
+
+        phase = phase_label_for_recording(self.attempt)
         context = dict(self.context)
         if phase != 'CHALLENGE1_RUNNING':
             context.update(c1_instruction=None, c1_step=None)
