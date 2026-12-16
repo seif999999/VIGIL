@@ -20,6 +20,7 @@ from evaluate_sessions import PRESENTATION_ATTACKS, wilson_interval
 from identity_switch import identity_backend_from_meta, normalize_identity_backend
 from live_enrollment import DEFAULT_LIVE_ENROLLMENTS_PATH
 from robot_mic import OPEN_GUARD_S
+from research_thesis_rules import RULE_FAIL_COLUMNS, RULE_RAW_COLUMNS
 from session_research_log import validate_attack_type
 
 MODE_FILTERS = ("passive", "random", "random_voice", "voice_only")
@@ -63,7 +64,7 @@ RESULT_FIELDS = (
     "live_c2_fail_reason",
     "replay_c2_fail_reason",
     "live_final_decision",
-)
+) + RULE_FAIL_COLUMNS + RULE_RAW_COLUMNS
 
 
 @dataclass(frozen=True)
@@ -470,6 +471,7 @@ def build_runner_command(
     participant: str,
     audio: Path | None,
     extra_argv: list[str],
+    disable_rules: str = "",
 ) -> list[str]:
     mode = str(attempt.meta.get("mode") or "passive")
     cmd = [
@@ -496,6 +498,8 @@ def build_runner_command(
     cmd.extend(extra_argv)
     if audio is not None and audio.is_file():
         cmd.extend(["--c2-audio-file", str(audio.resolve())])
+    if str(disable_rules or "").strip():
+        cmd.extend(["--disable-rules", str(disable_rules).strip()])
     return cmd
 
 
@@ -567,6 +571,7 @@ def result_from_run(
         "replay_c2_fail_reason": replay_c2_reason,
         "live_final_decision": live_final_decision,
     }
+    rule_tail = {col: "" for col in RULE_FAIL_COLUMNS + RULE_RAW_COLUMNS}
     if row is None:
         return {k: "" for k in RESULT_FIELDS} | {
             "attempt_id": attempt.attempt_id,
@@ -584,7 +589,7 @@ def result_from_run(
             "exit_code": str(exit_code),
             "log_dir": str(log_dir),
             "error": error or f"session_rows_missing exit={exit_code}",
-        } | voice_tail
+        } | voice_tail | rule_tail
     forced_logged = row.get("c2_forced_sentence_id")
     if forced_logged not in (None, "") and not c2_forced_sentence_id:
         c2_forced_sentence_id = str(forced_logged)
@@ -621,7 +626,7 @@ def result_from_run(
         "live_c2_fail_reason": live_c2_fail_reason,
         "replay_c2_fail_reason": replay_c2_reason,
         "live_final_decision": live_final_decision,
-    }
+    } | {col: str(row.get(col) or "") for col in RULE_FAIL_COLUMNS + RULE_RAW_COLUMNS}
 
 
 def read_results(path: Path) -> list[dict[str, str]]:
@@ -802,6 +807,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pad-backend", choices=("hypoc", "fasnet"), default="hypoc",
                         help="Force PAD backend for every replay (default hypoc = current S1)")
     parser.add_argument(
+        "--disable-rules",
+        default="",
+        help="Forwarded to live_research_e2e_auth.py (--disable-rules T164,...)",
+    )
+    parser.add_argument(
         "--label-corrections",
         type=Path,
         nargs="+",
@@ -932,6 +942,7 @@ def main(argv: list[str] | None = None) -> int:
                 participant=participant,
                 audio=audio if audio.is_file() else None,
                 extra_argv=extra_argv,
+                disable_rules=str(getattr(args, "disable_rules", "") or ""),
             )
             (log_dir / "runner_cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
             if notes:

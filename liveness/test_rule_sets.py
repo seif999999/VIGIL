@@ -359,6 +359,35 @@ class PlusRules1214Tests(unittest.TestCase):
             tr.observe(phase="WAIT_MOVE", face_count=1, pose=_pose(yaw), embedding=bob)
         self.assertEqual(tr.plus_first_fail_reason, "wrong_direction")
 
+    def test_b2_post_c1_pad_spoof_denies(self) -> None:
+        from research_thesis_rules import (
+            REASON_B2_POST_C1_PAD_SPOOF,
+            VERDICT_ACCEPT,
+            VERDICT_DENY,
+            b2_final_verdict_after_post_c1_pad,
+        )
+
+        v, r = b2_final_verdict_after_post_c1_pad(
+            c1_b2_ok=True,
+            c1_b2_reason="challenge1_b2_ok",
+            pad_state="SPOOF",
+            pad_median=0.12,
+        )
+        self.assertEqual((v, r), (VERDICT_DENY, REASON_B2_POST_C1_PAD_SPOOF))
+        v2, _ = b2_final_verdict_after_post_c1_pad(
+            c1_b2_ok=True,
+            c1_b2_reason="challenge1_b2_ok",
+            pad_state="REAL",
+            pad_median=0.95,
+        )
+        self.assertEqual(v2, VERDICT_ACCEPT)
+
+    def test_disable_t004_uses_one_frame(self) -> None:
+        from research_thesis_rules import RULE_T004, plus_same_face_min_consecutive
+
+        self.assertEqual(plus_same_face_min_consecutive(frozenset()), 2)
+        self.assertEqual(plus_same_face_min_consecutive(frozenset({RULE_T004})), 1)
+
     def test_tracker_plus_abort_needs_two_consecutive(self):
         tr, t = self._tracker()
         a = np.zeros(128); a[0] = 1.0

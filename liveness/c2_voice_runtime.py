@@ -470,6 +470,7 @@ class C2VoiceRuntime:
                 asr_debug_collector=asr_debug,
                 rules_mode=analyze_rules,
                 identity_match_threshold=id_match_thr,
+                disabled_rules=frozenset(getattr(rs, "disabled_rules", None) or ()) if rs else frozenset(),
             )
             veto, veto_error = '', ''
             last_seen = time.perf_counter()
@@ -573,6 +574,7 @@ class C2VoiceRuntime:
                             asr_debug_collector=None,
                             rules_mode='baseline',
                             identity_match_threshold=id_match_thr,
+                            disabled_rules=frozenset(getattr(rs, "disabled_rules", None) or ()),
                         )
                         dual.verdict_b3 = VERDICT_ACCEPT if b3_res.passed else 'DENY'
                         dual.verdict_b3_reason = 'c2_b3_ok' if b3_res.passed else (b3_res.fail_reason or '')

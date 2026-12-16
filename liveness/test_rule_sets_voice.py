@@ -74,10 +74,11 @@ class C2RuleSetVoiceTests(unittest.TestCase):
         self.assertEqual(b3, VERDICT_ACCEPT)
         self.assertEqual(pl, VERDICT_ACCEPT)
 
-    def test_pad_veto_plus_rejects_b3_accepts(self) -> None:
+    def test_pad_veto_b3_and_plus_reject_t009(self) -> None:
         snap = _ok_snap(pad_spoof_veto=True)
         self.assertEqual(verdict_plus_from_snapshot(snap)[0], VERDICT_DENY)
-        self.assertEqual(verdict_b3_from_snapshot(snap)[0], VERDICT_ACCEPT)
+        self.assertEqual(verdict_b3_from_snapshot(snap)[0], VERDICT_DENY)
+        self.assertEqual(verdict_b3_from_snapshot(snap)[1], "pad_spoof")
 
     def test_face_gap_plus_rejects_b3_accepts(self) -> None:
         snap = _ok_snap(max_face_gap_s=1.5)
@@ -89,6 +90,12 @@ class C2RuleSetVoiceTests(unittest.TestCase):
         dv = dual_verdict_from_snapshot(snap)
         self.assertEqual(dv.verdict_b3, VERDICT_DENY)
         self.assertEqual(dv.verdict_plus, VERDICT_DENY)
+
+    def test_disable_t019_restores_exact_words(self) -> None:
+        from research_thesis_rules import RULE_T019, plus_max_word_errors
+
+        self.assertEqual(plus_max_word_errors(frozenset()), 2)
+        self.assertEqual(plus_max_word_errors(frozenset({RULE_T019})), 0)
 
     def test_b3_transcript_reason(self) -> None:
         snap = _ok_snap(word_errors=1)

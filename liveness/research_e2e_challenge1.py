@@ -72,6 +72,7 @@ class C1RuleSetRunConfig:
     same_face_max: float = 9.0
     distance_metric: str = "l2"
     gallery_matrices: dict | None = None
+    disabled_rules: frozenset[str] = frozenset()
 
 
 def _shadow_live_abort_reason(reason: str | None) -> str | None:
@@ -662,6 +663,7 @@ def run_research_challenge1_interactive(
                     same_face_max=float(getattr(rs, "same_face_max", 9.0)),
                     distance_metric=str(getattr(rs, "distance_metric", "l2")),
                     gallery_matrices=getattr(rs, "gallery_matrices", None),
+                    disabled_rules=frozenset(getattr(rs, "disabled_rules", None) or ()),
                 )
                 baseline_pose = session._step.baseline  # noqa: SLF001
                 verdict_tracker.set_baseline(baseline_pose)
@@ -776,6 +778,19 @@ def run_research_challenge1_interactive(
             gesture_ok=bool(result.succeeded_gesture),
             fail_reason=(result.fail_reason.value if result.fail_reason else ""),
         )
+        try:
+            from research_thesis_rules import evaluate_c1_rule_ablation
+
+            dual_verdict.rule_ablation_c1 = evaluate_c1_rule_ablation(
+                verdict_tracker._frames,  # noqa: SLF001
+                expected_identity=verdict_tracker._expected,  # noqa: SLF001
+                matrices=verdict_tracker._matrices,  # noqa: SLF001
+                disabled=frozenset(getattr(rs, "disabled_rules", None) or ()),
+                passed_ms=getattr(verdict_tracker, "passed_ms", None),
+                plus_first_fail_reason=dual_verdict.plus_first_fail_reason,
+            )
+        except Exception as exc:  # logging only; never changes a verdict
+            print(f"[RULE ABLATION] C1 evaluation failed: {exc!r}", flush=True)
     return ResearchChallenge1Run(
         binding_session_id=binding_session_id,
         result=result,

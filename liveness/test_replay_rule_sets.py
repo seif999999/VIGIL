@@ -224,6 +224,12 @@ class ParseAndSummaryTests(unittest.TestCase):
             self.assertEqual(row["direction_replay"], "LEFT")
             self.assertEqual(row["verdict_b2"], "DENY")
             self.assertEqual(row["verdict_plus"], "ACCEPT")
+            from research_thesis_rules import RULE_FAIL_COLUMNS
+            from replay_rule_sets import RESULT_FIELDS
+
+            for col in RULE_FAIL_COLUMNS:
+                self.assertIn(col, RESULT_FIELDS)
+                self.assertIn(col, row)
 
     def test_summary_bpcer_apcer(self) -> None:
         rows = [

@@ -191,6 +191,12 @@ class PassiveRunnerTelemetryTests(unittest.TestCase):
         self.assertEqual(dec[0]["decision"], "RETRY")
 
 
+class DisableRulesCliTests(unittest.TestCase):
+    def test_disable_rules_parsed_on_parser(self) -> None:
+        args = build_arg_parser().parse_args(["--disable-rules", "T004,T019"])
+        self.assertEqual(getattr(args, "disable_rules"), "T004,T019")
+
+
 if __name__ == "__main__":
     unittest.main()
 

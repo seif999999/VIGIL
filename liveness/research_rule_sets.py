@@ -266,9 +266,11 @@ def _plus_same_face_fail(
     *,
     expected_identity: str | None,
     matrices: Mapping[str, np.ndarray],
+    min_consecutive: int = PLUS_SAME_FACE_MIN_CONSECUTIVE,
 ) -> tuple[str | None, float | None]:
-    """S2+: face changed only after PLUS_SAME_FACE_MIN_CONSECUTIVE bad frames in a row."""
+    """S2+: face changed only after min_consecutive bad frames in a row (T004)."""
     run = 0
+    need = max(1, int(min_consecutive))
     for fr in frames:
         if fr.phase not in _CHALLENGE_PHASES:
             continue
@@ -276,7 +278,7 @@ def _plus_same_face_fail(
             fr.embedding, expected_identity=expected_identity, matrices=matrices, for_b2=False
         )
         run = run + 1 if bad else 0
-        if run >= PLUS_SAME_FACE_MIN_CONSECUTIVE:
+        if run >= need:
             return bad, fr.elapsed_ms
     return None, None
 
@@ -454,7 +456,18 @@ class C1OnlineVerdictTracker:
         same_face_max: float = SAME_FACE_L2_MAX,
         distance_metric: str = "l2",
         gallery_matrices: Mapping[str, np.ndarray] | None = None,
+        disabled_rules: frozenset[str] | None = None,
     ) -> None:
+        from research_thesis_rules import (
+            plus_enforce_face_scale,
+            plus_enforce_wrong_direction,
+            plus_same_face_min_consecutive,
+        )
+
+        self._disabled = disabled_rules or frozenset()
+        self._plus_same_face_min = plus_same_face_min_consecutive(self._disabled)
+        self._enforce_wrong = plus_enforce_wrong_direction(self._disabled)
+        self._enforce_scale = plus_enforce_face_scale(self._disabled)
         self._direction = direction
         self._expected = expected_identity
         self._same_face_max = float(same_face_max)
@@ -533,7 +546,7 @@ class C1OnlineVerdictTracker:
             self._plus_bad_run = self._plus_bad_run + 1 if pl else 0
             if b2:
                 b2_abort = f"challenge1_failed:{b2}"
-            if pl and self._plus_bad_run >= PLUS_SAME_FACE_MIN_CONSECUTIVE:
+            if pl and self._plus_bad_run >= self._plus_same_face_min:
                 plus_abort = f"challenge1_failed:{pl}"
             if b2_abort or plus_abort:
                 return b2_abort, plus_abort
@@ -542,7 +555,9 @@ class C1OnlineVerdictTracker:
     def _track_plus_only(self, fr: C1ConsumedFrame) -> None:
         if self.plus_first_fail_reason:
             return
-        scale, scale_ms = _plus_face_scale_fail(self._frames)
+        if not self._enforce_scale and not self._enforce_wrong:
+            return
+        scale, scale_ms = _plus_face_scale_fail(self._frames) if self._enforce_scale else (None, None)
         if scale:
             self.plus_first_fail_reason = scale
             self.plus_first_fail_ms = scale_ms
@@ -554,7 +569,7 @@ class C1OnlineVerdictTracker:
         _progress, _reached, wrong = direction_progress(
             fr.direction, d_yaw, d_pitch, thr
         )
-        if wrong:
+        if wrong and self._enforce_wrong:
             self.plus_first_fail_reason = "wrong_direction"
             self.plus_first_fail_ms = fr.elapsed_ms
 
@@ -654,6 +669,7 @@ class C2RuleSetRunConfig:
 
     rules: str = "plus"
     shadow: bool = False
+    disabled_rules: frozenset[str] = frozenset()
 
 
 RTCAPTCHA_SPEECH_ONSET_MAX_S = 5.0
@@ -757,9 +773,12 @@ def plus_only_fail_from_snapshot(snap: C2EvidenceSnapshot) -> str | None:
 
 
 def verdict_b3_from_snapshot(snap: C2EvidenceSnapshot) -> tuple[str, str]:
+    """B3 (rtCaptcha exact words + Firc passive PAD during C2, T009)."""
     shared = _c2_shared_fail(snap)
     if shared:
         return VERDICT_DENY, shared
+    if snap.pad_spoof_veto:
+        return VERDICT_DENY, "pad_spoof"
     if snap.word_errors is None:
         return VERDICT_DENY, "analysis_error"
     if snap.word_errors > 0:
@@ -875,7 +894,6 @@ def shadow_allows_continue_after_plus_c2_fail(plus_only_reason: str) -> bool:
     return plus_only_reason in (
         "response_before_challenge",
         "face_lost",
-        "pad_spoof",
         "no_speech",
     )
 
@@ -887,4 +905,5 @@ def capture_fail_is_plus_only(
 ) -> bool:
     if from_face_gap:
         return True
-    return reason in ("response_before_challenge", "pad_spoof")
+    # T009 pad_spoof is enforced for B3/S3+; not a plus-only capture abort.
+    return reason == "response_before_challenge"
