@@ -288,7 +288,12 @@ def _observation_scalar_float(value: Any) -> float | None:
         return None
 
 
-def face_failure(observation: FaceObservation, expected_user: str) -> str:
+def face_failure(
+    observation: FaceObservation,
+    expected_user: str,
+    *,
+    match_threshold: float = MATCH_THRESHOLD,
+) -> str:
     if observation.face_count > 1:
         return 'multiple_faces'
     if observation.face_count != 1:
@@ -310,7 +315,7 @@ def face_failure(observation: FaceObservation, expected_user: str) -> str:
     l2 = _observation_scalar_float(observation.l2)
     if l2 is None:
         return 'face_evidence_unavailable'
-    if not expected_user or obs_id != str(expected_user) or l2 >= MATCH_THRESHOLD:
+    if not expected_user or obs_id != str(expected_user) or l2 >= float(match_threshold):
         return 'identity_mismatch'
     return ''
 
@@ -415,22 +420,36 @@ class VoiceEngine(Models):
 
 
 class FaceVerifier:
-    """Use the runner's actual detector, PAD, FaceNet and current gallery every frame."""
+    """Use the runner's actual detector, PAD, identity model and current gallery every frame."""
     def __init__(self, *, engine, detector, fasnet, facenet, gallery, enrollment_index,
                  preprocess='scrfd_align', min_query_embed_norm=2.0,
                  pad_backend='fasnet', hypoc_worker=None, hypoc_rows=None, hypoc_scope=None,
-                 hypoc_callback=None):
+                 hypoc_callback=None, identity_backend='arcface', arcface=None,
+                 identity_match_threshold=None):
         self.engine, self.detector, self.fasnet, self.facenet = engine, detector, fasnet, facenet
         self.pad_backend = pad_backend
         self.hypoc_worker, self.hypoc_rows, self.hypoc_scope = hypoc_worker, hypoc_rows, hypoc_scope
         self.hypoc_callback = hypoc_callback
         self.gallery, self.index = gallery, enrollment_index
         self.preprocess, self.min_query_embed_norm = preprocess, min_query_embed_norm
+        self.identity_backend = str(identity_backend or "arcface").strip().lower()
+        self.arcface = arcface
+        from identity_switch import IdentityThresholds, match_identity_backend
+
+        self._id_thresh = IdentityThresholds.for_backend(self.identity_backend)  # type: ignore[arg-type]
+        self.identity_match_threshold = (
+            float(identity_match_threshold)
+            if identity_match_threshold is not None
+            else self._id_thresh.match_threshold
+        )
+        self._match_identity = match_identity_backend
 
     def __call__(self, frame, captured_t):
-        from research_facenet_evidence import (evaluate_research_facenet_evidence,
-                                              evaluate_research_facenet_evidence_scrfd,
-                                              match_to_low_norm_gallery_is_invalid)
+        from identity_switch import evaluate_research_identity_evidence_scrfd
+        from research_facenet_evidence import (
+            evaluate_research_facenet_evidence,
+            match_to_low_norm_gallery_is_invalid,
+        )
         from research_facenet_diag import nearest_gallery_hit
         t0 = time.perf_counter()
         try:
@@ -456,9 +475,14 @@ class FaceVerifier:
                                        error=str(fas.error or ''), timings_ms=timings)
             t = time.perf_counter()
             if self.preprocess == 'scrfd_align':
-                evidence = evaluate_research_facenet_evidence_scrfd(
-                    frame, face.landmarks, onnx_fwd=self.facenet._onnx_fwd,
-                    min_query_embed_norm=self.min_query_embed_norm)
+                evidence = evaluate_research_identity_evidence_scrfd(
+                    frame,
+                    face.landmarks,
+                    backend=self.identity_backend,  # type: ignore[arg-type]
+                    facenet_onnx_fwd=getattr(self.facenet, "_onnx_fwd", None),
+                    arcface=self.arcface,
+                    min_query_embed_norm=self.min_query_embed_norm,
+                )
             else:
                 from research_facenet_diag import opencv_extract_diag
                 x1, y1, x2, y2 = map(int, face.bbox)
@@ -467,17 +491,28 @@ class FaceVerifier:
                 evidence = evaluate_research_facenet_evidence(
                     crop, facenet=self.facenet, opencv_extract_diag_fn=opencv_extract_diag,
                     min_query_embed_norm=self.min_query_embed_norm)
-            match = (match_identity(evidence.embedding, self.gallery, enrollment_index=self.index)
-                     if evidence.usable_for_match else None)
+            match = (
+                self._match_identity(
+                    evidence.embedding,
+                    self.gallery,
+                    backend=self.identity_backend,  # type: ignore[arg-type]
+                    threshold=self.identity_match_threshold,
+                    enrollment_index=self.index,
+                )
+                if evidence.usable_for_match
+                else None
+            )
             error = str(fas.error or '') if fas is not None else ''
             if match is None:
                 error = error or evidence.reason
             else:
-                hit = nearest_gallery_hit(evidence.embedding, self.index)
-                dirty, reason = match_to_low_norm_gallery_is_invalid(
-                    gallery_norm=hit.gallery_norm, distance=match.best_distance)
-                if dirty:
-                    error = reason
+                if self.identity_backend == "facenet":
+                    hit = nearest_gallery_hit(evidence.embedding, self.index)
+                    dirty, reason = match_to_low_norm_gallery_is_invalid(
+                        gallery_norm=hit.gallery_norm, distance=match.best_distance
+                    )
+                    if dirty:
+                        error = reason
             timings['face_identity'] = (time.perf_counter() - t) * 1000
             t = time.perf_counter()
             mouth = self.engine.mouth_from_bbox(frame, face.bbox)
@@ -609,7 +644,8 @@ def _format_capture_error(exc: BaseException) -> str:
 def capture_response(*, read_frame, observe_frame, show_frame, expected_user,
                      issued_t, issued_utc, response_open_t, mic=None, stop_check=lambda: False,
                      config=CONFIG, recorder_factory=AudioRecorder, clock=time.perf_counter,
-                     wait_for_audio_ready=False, shadow_capture: bool = False):
+                     wait_for_audio_ready=False, shadow_capture: bool = False,
+                     identity_match_threshold: float = MATCH_THRESHOLD):
     """Consume only fresh frames; check every consumed frame while recording.
 
     Caller must show the sentence, finish TTS, then invoke this function.
@@ -646,7 +682,9 @@ def capture_response(*, read_frame, observe_frame, show_frame, expected_user,
             last_token, last_frame_t = token, captured_t
             observation = observe_frame(frame, captured_t)
             capture.faces.append(observation)
-            reason = face_failure(observation, expected_user)
+            reason = face_failure(
+                observation, expected_user, match_threshold=identity_match_threshold
+            )
             if reason:
                 capture.per_frame_face_fail = reason
                 capture.fail_reason = reason
@@ -699,7 +737,8 @@ def capture_response(*, read_frame, observe_frame, show_frame, expected_user,
 def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user: str,
                      gallery: dict[str, Any], engine, config=CONFIG,
                      enrollment=False, asr_debug_collector: dict | None = None,
-                     rules_mode: str = "plus") -> tuple[C2Result, np.ndarray | None]:
+                     rules_mode: str = "plus",
+                     identity_match_threshold: float = MATCH_THRESHOLD) -> tuple[C2Result, np.ndarray | None]:
     """Exact words, claimed speaker, aligned lips and uninterrupted face evidence."""
     t0 = time.perf_counter()
     values = dict(pad_backend=capture.pad_backend,
@@ -745,7 +784,9 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
     if not capture.faces or len(capture.faces) < config.min_face_frames:
         return finish('face_lost')
     for face in capture.faces:
-        reason = face_failure(face, expected_user)
+        reason = face_failure(
+            face, expected_user, match_threshold=identity_match_threshold
+        )
         if reason:
             return finish(reason)
     face_times = np.array([f.t for f in capture.faces])

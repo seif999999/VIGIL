@@ -34,6 +34,7 @@ from c2_voice_runtime import C2VoiceRuntime, show_enrollment_feedback
 from challenge1_session import Challenge1FailReason
 from challenge1_tts import prewarm_tts
 from face_bridge import load_face_detector_module
+from arcface_identity import ArcFaceIdentity, evaluate_research_arcface_evidence_scrfd
 from facenet_identity import (
     DEFAULT_ENROLLMENT_PATH,
     MATCH_THRESHOLD,
@@ -42,6 +43,15 @@ from facenet_identity import (
     build_enrollment_index,
     identity_embedding_count,
     match_identity,
+)
+from identity_switch import (
+    IdentityThresholds,
+    build_identity_enrollment_index,
+    evaluate_research_identity_evidence_scrfd,
+    gallery_matrices_for_backend,
+    identity_gallery_embedding_count,
+    match_identity_backend,
+    normalize_identity_backend,
 )
 from fasnet_decision_policy import active_research_policy
 from fasnet_liveness import FasNetClass, FasNetLiveness
@@ -545,6 +555,8 @@ class AttemptState:
     # self-consistency reference for C1 continuity diagnostics.
     c1_reference_embeddings: list[list[float]] = field(default_factory=list)
     identity_agg_policy: str = IDENTITY_AGG_MIN
+    identity_backend: str = "arcface"
+    identity_thresholds: IdentityThresholds | None = None
     auth_mode: str = "challenge"
     c1_always: bool = False
     c1_steps: int = RESEARCH_C1_N_STEPS
@@ -1277,6 +1289,15 @@ def _note_facenet_continuity(
     attempt._prev_facenet_frame_seq = int(frame_seq)
 
 
+def _identity_thresholds_for(attempt: AttemptState) -> IdentityThresholds:
+    t = attempt.identity_thresholds
+    if t is not None:
+        return t
+    return IdentityThresholds.for_backend(
+        normalize_identity_backend(getattr(attempt, "identity_backend", None))
+    )
+
+
 def _apply_pad_route(
     attempt: AttemptState,
     pad_buf: FrozenPadWindowBuffer,
@@ -1286,14 +1307,22 @@ def _apply_pad_route(
     n_frames: int,
 ) -> None:
     policy = normalize_identity_agg_policy(attempt.identity_agg_policy)
+    id_th = _identity_thresholds_for(attempt)
     identity = summarize_identity(
-        attempt.distances_in_window, agg_policy=policy
+        attempt.distances_in_window,
+        agg_policy=policy,
+        threshold=id_th.match_threshold,
+        confident_threshold=id_th.confident_match_max,
+    )
+    continuity_cfg = replace(
+        RESEARCH_CONTINUITY,
+        match_threshold=id_th.match_threshold,
     )
     # Continuity gate: block ACCEPT driven by one early MATCH then invalids.
     cont = assess_facenet_continuity(
         attempt.facenet_eval_diags,
         window_end_frame_seq=attempt.frame_seq,
-        config=RESEARCH_CONTINUITY,
+        config=continuity_cfg,
     )
     if (
         identity.state in (IdentityState.MATCH, IdentityState.UNCERTAIN)
@@ -1631,6 +1660,10 @@ def run_session(
     identity_agg = normalize_identity_agg_policy(
         getattr(args, "facenet_window_agg", IDENTITY_AGG_MIN)
     )
+    identity_backend = normalize_identity_backend(
+        getattr(args, "identity_backend", None)
+    )
+    identity_thresholds = IdentityThresholds.for_backend(identity_backend)
     run_mode_raw = str(getattr(args, "mode", "challenge"))
     run_mode, c1_always, passive_mode = parse_research_auth_mode(run_mode_raw)
     rules_set, rules_shadow = _resolve_rules_cli(args, run_mode)
@@ -1655,6 +1688,11 @@ def run_session(
         file=sys.stderr,
     )
     banner = frozen_pad_banner(identity_agg_policy=identity_agg)
+    banner["identity_backend"] = identity_backend
+    banner["match_threshold"] = identity_thresholds.match_threshold
+    banner["match_threshold_status"] = identity_thresholds.threshold_status
+    banner["identity_confident_match_max"] = identity_thresholds.confident_match_max
+    banner["identity_metric"] = identity_thresholds.metric
     banner.update(pad_backend=pad_backend, pad_hypoc_threshold=hypoc_threshold)
     if pad_backend == "hypoc":
         banner.update(method="median_hypoc", real_min=hypoc_threshold, spoof_min=None, min_valid=3)
@@ -1763,7 +1801,9 @@ def run_session(
     db = load_live_enrollments(live_path)
     identities = db.get("identities") or {}
     n_ids = len(identities)
-    n_emb = sum(identity_embedding_count(db, i) for i in identities)
+    n_emb = sum(
+        identity_gallery_embedding_count(db, i, identity_backend) for i in identities
+    )
     gallery_empty = n_emb <= 0
     if gallery_empty:
         e2e_print(
@@ -1781,12 +1821,17 @@ def run_session(
     pipeline = FriendAuthPipeline(
         detector,
         enrollment_path=live_path,
-        match_threshold=MATCH_THRESHOLD,
+        match_threshold=identity_thresholds.match_threshold,
         fasnet_policy=active_research_policy(),
         enable_fasnet=pad_backend == "fasnet",
     )
-    print(f"[INFO] Warming {pad_backend} + FaceNet...")
+    arcface_model = ArcFaceIdentity()
+    print(
+        f"[INFO] Warming {pad_backend} + identity={identity_backend} "
+        f"(FaceNet pipeline warm for fallback/enroll)..."
+    )
     pipeline.warm_up()
+    arcface_model.warm_up()
     voice_runtime = C2VoiceRuntime(
         assets=Path(getattr(args, "c2_assets", C2_ASSETS)),
         device=str(getattr(args, "c2_device", "auto")),
@@ -1885,15 +1930,20 @@ def run_session(
     if profiler.enabled and not use_robot_voice and not args.no_tts:
         e2e_print(f"[INFO] Laptop TTS engine={laptop_tts_engine_name()}")
     pipeline._enrollments = db
-    pipeline._enrollment_index = build_enrollment_index(db)
+    pipeline._enrollment_index = build_identity_enrollment_index(db, identity_backend)
     fasnet: FasNetLiveness = pipeline.fasnet
     facenet: FaceNetIdentity = pipeline.facenet
     print(
-        f"[INFO] FaceNet backend={facenet.backend} "
+        f"[INFO] identity_backend={identity_backend} "
+        f"match_thr={identity_thresholds.match_threshold} "
+        f"({identity_thresholds.threshold_status}) "
+        f"FaceNet_runtime={facenet.backend} "
         f"gallery identities={n_ids} embeddings={n_emb} "
         f"research_min_query_embed_norm={RESEARCH_MIN_QUERY_EMBED_NORM}"
     )
     for ident_id in identities:
+        if identity_backend != "facenet":
+            continue
         low = gallery_low_norm_indices(
             pipeline.enrollment_index, identity_id=ident_id, norm_max=6.0
         )
@@ -1928,6 +1978,8 @@ def run_session(
     pad_buf = (HypOCPadWindowBuffer(real_min=hypoc_threshold) if pad_backend == "hypoc"
                else FrozenPadWindowBuffer())
     attempt = AttemptState(identity_agg_policy=identity_agg)
+    attempt.identity_backend = identity_backend
+    attempt.identity_thresholds = identity_thresholds
     attempt.pad_backend = pad_backend
     attempt.pad_hypoc_threshold = hypoc_threshold
     attempt.c1_always = c1_always
@@ -1968,10 +2020,14 @@ def run_session(
     attempt.rules_shadow = rules_shadow
     if getattr(args, "record_dir", None) is not None:
         try:
+            research_continuity = replace(
+                RESEARCH_CONTINUITY,
+                match_threshold=identity_thresholds.match_threshold,
+            )
             attempt.recorder = AttemptRecorder(
                 args.record_dir, attempt, labels=labels_from_args(args),
                 thresholds=dict(banner,
-                                continuity=asdict(RESEARCH_CONTINUITY),
+                                continuity=asdict(research_continuity),
                                 move_closer_gate=not getattr(args, "no_move_closer", False)),
                 camera_source=args.camera)
         except Exception as exc:
@@ -2274,6 +2330,7 @@ def run_session(
                 detector=detector,
                 fasnet=fasnet,
                 facenet=facenet,
+                arcface=arcface_model,
                 identity=name,
                 live_path=live_path,
                 poll_key=poll_key_code,
@@ -2320,10 +2377,14 @@ def run_session(
         if ok_enroll:
             live_db = load_live_enrollments(live_path)
             pipeline._enrollments = live_db
-            pipeline._enrollment_index = build_enrollment_index(live_db)
+            pipeline._enrollment_index = build_identity_enrollment_index(
+                live_db, identity_backend
+            )
             db = live_db
             identities = db.get("identities") or {}
-            n_emb = sum(identity_embedding_count(db, i) for i in identities)
+            n_emb = sum(
+        identity_gallery_embedding_count(db, i, identity_backend) for i in identities
+    )
             gallery_empty = n_emb <= 0
             if decision_voice is not None:
                 decision_voice.set_gallery_empty(gallery_empty)
@@ -2451,8 +2512,12 @@ def run_session(
                         gallery=pipeline.enrollments, enrollment_index=pipeline.enrollment_index,
                         cap=cap, window=WINDOW, detector=detector, fasnet=fasnet, facenet=facenet,
                         poll_key=poll_key_code, stop_check=shutdown.stop_event.is_set,
-                        preprocess=facenet_preprocess, min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                        preprocess=facenet_preprocess,
+                        min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
                         rule_set=c2_rule_set,
+                        identity_backend=identity_backend,
+                        arcface=arcface_model,
+                        identity_match_threshold=identity_thresholds.match_threshold,
                         **({"record_observer": attempt.recorder} if attempt.recorder is not None else {}),
                     )
                     if binding != attempt.session_id:
@@ -2496,6 +2561,12 @@ def run_session(
                     )
                     c1_rule_set: C1RuleSetRunConfig | None = None
                     if rules_active_for_mode(attempt.auth_mode, attempt.rules_set):
+                        c1_gallery_mats = gallery_matrices_for_backend(
+                            pipeline.enrollment_index,
+                            pipeline._enrollments,
+                            attempt.expected_identity,
+                            identity_backend,
+                        )
                         c1_rule_set = C1RuleSetRunConfig(
                             rules=attempt.rules_set,
                             shadow=attempt.rules_shadow,
@@ -2504,6 +2575,11 @@ def run_session(
                             enrollment_index=pipeline.enrollment_index,
                             enrollments=pipeline._enrollments,
                             onnx_fwd=getattr(facenet, "_onnx_fwd", None),
+                            identity_backend=identity_backend,
+                            arcface=arcface_model,
+                            same_face_max=identity_thresholds.same_face_max,
+                            distance_metric=identity_thresholds.metric,
+                            gallery_matrices=c1_gallery_mats,
                         )
                     c1 = run_research_challenge1_interactive(
                         pipeline,
@@ -2905,19 +2981,30 @@ def run_session(
                         ).strip().lower()
                         with profiler.stage("facenet"):
                             if preprocess_mode == "scrfd_align":
-                                ev = evaluate_research_facenet_evidence_scrfd(
+                                ev = evaluate_research_identity_evidence_scrfd(
                                     frame,
                                     _lm,
-                                    onnx_fwd=facenet._onnx_fwd,
+                                    backend=identity_backend,
+                                    facenet_onnx_fwd=getattr(
+                                        facenet, "_onnx_fwd", None
+                                    ),
+                                    arcface=arcface_model,
                                     min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
                                 )
                             else:
-                                ev = evaluate_research_facenet_evidence(
-                                    crop,
-                                    facenet=facenet,
-                                    opencv_extract_diag_fn=opencv_extract_diag,
-                                    min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
-                                )
+                                if identity_backend == "arcface":
+                                    ev = evaluate_research_arcface_evidence_scrfd(
+                                        frame,
+                                        _lm,
+                                        arcface=arcface_model,
+                                    )
+                                else:
+                                    ev = evaluate_research_facenet_evidence(
+                                        crop,
+                                        facenet=facenet,
+                                        opencv_extract_diag_fn=opencv_extract_diag,
+                                        min_query_embed_norm=RESEARCH_MIN_QUERY_EMBED_NORM,
+                                    )
                         if not ev.usable_for_match:
                             attempt.last_evidence_freshness = f"invalid:{ev.status}"
                             if reason_is_unsupported_pose(ev.reason):
@@ -2987,24 +3074,31 @@ def run_session(
                                 refs = attempt.c1_reference_embeddings
                                 refs.append(list(emb))
                                 del refs[:-C1_CONT_REF_MAX]
-                            match = match_identity(
+                            match = match_identity_backend(
                                 emb,
                                 pipeline.enrollments,
-                                threshold=MATCH_THRESHOLD,
+                                backend=identity_backend,
+                                threshold=identity_thresholds.match_threshold,
                                 enrollment_index=pipeline.enrollment_index,
                             )
                             record_match = match
                             if match.best_distance is not None:
-                                hit = nearest_gallery_hit(
-                                    emb, pipeline.enrollment_index
-                                )
-                                l2_f = float(match.best_distance)
-                                dirty_hit, dirty_reason = (
-                                    match_to_low_norm_gallery_is_invalid(
-                                        gallery_norm=hit.gallery_norm,
-                                        distance=l2_f,
+                                dirty_hit = False
+                                dirty_reason = "ok"
+                                if identity_backend == "facenet":
+                                    hit = nearest_gallery_hit(
+                                        emb, pipeline.enrollment_index
                                     )
-                                )
+                                    l2_f = float(match.best_distance)
+                                    dirty_hit, dirty_reason = (
+                                        match_to_low_norm_gallery_is_invalid(
+                                            gallery_norm=hit.gallery_norm,
+                                            distance=l2_f,
+                                        )
+                                    )
+                                else:
+                                    l2_f = float(match.best_distance or 0.0)
+                                    hit = None
                                 live_distance = match.best_distance
                                 # Optional extra opencv dump when verbose.
                                 ocv_conf = ev.opencv_confidence
@@ -3016,12 +3110,21 @@ def run_session(
                                         ocv_eyes = ocv.get("has_eyes", ocv_eyes)
                                     except Exception:  # noqa: BLE001
                                         pass
-                                collapsed = suspect_collapsed_embed(
-                                    embed_norm=emb_norm,
-                                    l2=l2_f,
-                                    gallery_norm=hit.gallery_norm,
-                                    opencv_confidence=ocv_conf,
-                                    opencv_has_eyes=ocv_eyes,
+                                g_norm = (
+                                    hit.gallery_norm
+                                    if hit is not None
+                                    else None
+                                )
+                                collapsed = (
+                                    False
+                                    if identity_backend != "facenet"
+                                    else suspect_collapsed_embed(
+                                        embed_norm=emb_norm,
+                                        l2=l2_f,
+                                        gallery_norm=g_norm,
+                                        opencv_confidence=ocv_conf,
+                                        opencv_has_eyes=ocv_eyes,
+                                    )
                                 )
                                 crop_hash = (
                                     crop_content_sha256_12(crop)
@@ -3563,6 +3666,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Disable post-C1 return-to-center (A/B only; known DeepFace "
             "profile-crop failure mode)"
+        ),
+    )
+    p.add_argument(
+        "--identity-backend",
+        choices=["arcface", "facenet"],
+        default="arcface",
+        help=(
+            "Identity model for research E2E (default arcface; facenet optional fallback). "
+            "Recorded in session rows and recording meta.json."
         ),
     )
     p.add_argument(

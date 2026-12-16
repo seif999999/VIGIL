@@ -122,7 +122,9 @@ class C2VoiceRuntime:
                       cap, window, detector, fasnet, facenet, poll_key,
                       stop_check, preprocess='scrfd_align', min_query_embed_norm=2.0,
                       enrollment=False, enrollment_retry=False, enrollment_progress=None,
-                      record_observer=None, rule_set=None):
+                      record_observer=None, rule_set=None,
+                      identity_backend='arcface', arcface=None,
+                      identity_match_threshold=None):
         self._last_dual_verdict = None
         total_start = time.perf_counter()
         common = dict(sentence_id=sentence.id, sentence=sentence.text,
@@ -237,11 +239,24 @@ class C2VoiceRuntime:
 
             hypoc_rows, hypoc_scope = [], object()
             backend = self.pad_backend
-            verifier = FaceVerifier(engine=engine, detector=detector, fasnet=fasnet,
-                                    facenet=facenet, gallery=gallery, enrollment_index=enrollment_index,
-                                    preprocess=preprocess, min_query_embed_norm=min_query_embed_norm,
-                                    pad_backend=backend, hypoc_worker=self.hypoc_worker,
-                                    hypoc_rows=hypoc_rows, hypoc_scope=hypoc_scope)
+            verifier = FaceVerifier(
+                engine=engine,
+                detector=detector,
+                fasnet=fasnet,
+                facenet=facenet,
+                gallery=gallery,
+                enrollment_index=enrollment_index,
+                preprocess=preprocess,
+                min_query_embed_norm=min_query_embed_norm,
+                pad_backend=backend,
+                hypoc_worker=self.hypoc_worker,
+                hypoc_rows=hypoc_rows,
+                hypoc_scope=hypoc_scope,
+                identity_backend=identity_backend,
+                arcface=arcface,
+                identity_match_threshold=identity_match_threshold,
+            )
+            id_match_thr = verifier.identity_match_threshold
             verifier.hypoc_sampling = False
             verifier.hypoc_threshold = self.hypoc_threshold
             if record_observer is not None:
@@ -395,6 +410,7 @@ class C2VoiceRuntime:
                 config=self.config,
                 wait_for_audio_ready=True,
                 shadow_capture=lenient_plus_capture,
+                identity_match_threshold=id_match_thr,
             )
             verifier.hypoc_sampling = False
             capture.pad_backend = backend
@@ -453,6 +469,7 @@ class C2VoiceRuntime:
                 enrollment=enrollment,
                 asr_debug_collector=asr_debug,
                 rules_mode=analyze_rules,
+                identity_match_threshold=id_match_thr,
             )
             veto, veto_error = '', ''
             last_seen = time.perf_counter()
@@ -546,9 +563,17 @@ class C2VoiceRuntime:
                     # the S3+ analysis stops early on plus-only rules (no ASR/speaker/lip values).
                     try:
                         b3_res, _ = analyze_response(
-                            capture, sentence=sentence, expected_user=expected_user, gallery=gallery,
-                            engine=engine, config=self.config, enrollment=False,
-                            asr_debug_collector=None, rules_mode='baseline')
+                            capture,
+                            sentence=sentence,
+                            expected_user=expected_user,
+                            gallery=gallery,
+                            engine=engine,
+                            config=self.config,
+                            enrollment=False,
+                            asr_debug_collector=None,
+                            rules_mode='baseline',
+                            identity_match_threshold=id_match_thr,
+                        )
                         dual.verdict_b3 = VERDICT_ACCEPT if b3_res.passed else 'DENY'
                         dual.verdict_b3_reason = 'c2_b3_ok' if b3_res.passed else (b3_res.fail_reason or '')
                     except Exception as exc:  # noqa: BLE001

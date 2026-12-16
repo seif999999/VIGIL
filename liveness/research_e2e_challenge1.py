@@ -67,6 +67,11 @@ class C1RuleSetRunConfig:
     enrollment_index: dict | None = None
     enrollments: dict | None = None
     onnx_fwd: object | None = None
+    identity_backend: str = "arcface"
+    arcface: object | None = None
+    same_face_max: float = 9.0
+    distance_metric: str = "l2"
+    gallery_matrices: dict | None = None
 
 
 def _shadow_live_abort_reason(reason: str | None) -> str | None:
@@ -317,18 +322,27 @@ def run_research_challenge1_interactive(
     step_timer_t0: float | None = None
 
     def _embed_turned(frame: np.ndarray, landmarks: Any) -> Any:
-        if rs is None or rs.onnx_fwd is None:
+        if rs is None:
             return None
         try:
-            from research_facenet_scrfd_align import embed_with_scrfd_align
             from c1_continuity_diag import DIAG_MAX_ABS_YAW
 
-            emb, _a, _ms, err = embed_with_scrfd_align(
-                frame,
-                landmarks,
-                onnx_fwd=rs.onnx_fwd,
-                max_abs_yaw=DIAG_MAX_ABS_YAW,
-            )
+            backend = str(getattr(rs, "identity_backend", "facenet") or "facenet").lower()
+            if backend == "arcface" and getattr(rs, "arcface", None) is not None:
+                emb, _ms, err = rs.arcface.embed(  # type: ignore[union-attr]
+                    frame, landmarks, max_abs_yaw=DIAG_MAX_ABS_YAW
+                )
+            elif rs.onnx_fwd is not None:
+                from research_facenet_scrfd_align import embed_with_scrfd_align
+
+                emb, _a, _ms, err = embed_with_scrfd_align(
+                    frame,
+                    landmarks,
+                    onnx_fwd=rs.onnx_fwd,
+                    max_abs_yaw=DIAG_MAX_ABS_YAW,
+                )
+            else:
+                return None
             if emb is None or err:
                 return None
             return np.asarray(emb, dtype=np.float64).reshape(-1)
@@ -645,6 +659,9 @@ def run_research_challenge1_interactive(
                     hold_ms=float(timing.hold_ms),
                     step_timer_t0=step_timer_t0,
                     clock=clock,
+                    same_face_max=float(getattr(rs, "same_face_max", 9.0)),
+                    distance_metric=str(getattr(rs, "distance_metric", "l2")),
+                    gallery_matrices=getattr(rs, "gallery_matrices", None),
                 )
                 baseline_pose = session._step.baseline  # noqa: SLF001
                 verdict_tracker.set_baseline(baseline_pose)

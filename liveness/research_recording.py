@@ -48,11 +48,16 @@ class AttemptRecorder:
         if self.root == gallery or gallery in self.root.parents:
             raise ValueError('record-dir must be outside liveness/data')
         self.attempt = attempt
-        self.base_meta = dict(pad_backend=getattr(attempt, "pad_backend", "fasnet"),
-                              pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None),
-                              labels=asdict(labels), thresholds=thresholds,
-                              camera_source=str(camera_source),
-                              input_source=str(camera_source), schema_version=1)
+        self.base_meta = dict(
+            pad_backend=getattr(attempt, "pad_backend", "fasnet"),
+            pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None),
+            identity_backend=str(getattr(attempt, "identity_backend", "arcface")),
+            labels=asdict(labels),
+            thresholds=thresholds,
+            camera_source=str(camera_source),
+            input_source=str(camera_source),
+            schema_version=1,
+        )
         self.images = queue.Queue(maxsize=image_queue_size)
         self.metadata = queue.Queue(maxsize=metadata_queue_size)
         self.stop = threading.Event()
