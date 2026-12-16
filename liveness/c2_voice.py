@@ -738,7 +738,8 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
                      gallery: dict[str, Any], engine, config=CONFIG,
                      enrollment=False, asr_debug_collector: dict | None = None,
                      rules_mode: str = "plus",
-                     identity_match_threshold: float = MATCH_THRESHOLD) -> tuple[C2Result, np.ndarray | None]:
+                     identity_match_threshold: float = MATCH_THRESHOLD,
+                     disabled_rules: frozenset[str] | None = None) -> tuple[C2Result, np.ndarray | None]:
     """Exact words, claimed speaker, aligned lips and uninterrupted face evidence."""
     t0 = time.perf_counter()
     values = dict(pad_backend=capture.pad_backend,
@@ -764,12 +765,21 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
     # 12-11 review: rtCaptcha onset rule is for authentication only, never enrollment.
     if not enrollment and open_t > 0 and capture.response_start_t - open_t > RTCAPTCHA_SPEECH_ONSET_MAX_S:
         return finish('late_response_onset')
+    from research_thesis_rules import (
+        RULE_T009,
+        RULE_T170,
+        RULE_T171,
+        plus_max_word_errors,
+        rule_enabled,
+    )
+
+    disabled = disabled_rules if disabled_rules is not None else frozenset()
     plus_rules = rules_mode != "baseline"
-    if plus_rules and capture.response_start_t < capture.issued_t:
+    if plus_rules and rule_enabled(RULE_T170, disabled) and capture.response_start_t < capture.issued_t:
         return finish('response_before_challenge')
     if not capture.ended_by_silence:
         return finish('timeout')
-    if plus_rules and capture.speech_ms < config.speech_ms_min:
+    if plus_rules and rule_enabled(RULE_T171, disabled) and capture.speech_ms < config.speech_ms_min:
         return finish('no_speech')
     if len(capture.audio) != len(capture.audio_t):
         values['error'] = 'Audio sample and timestamp counts differ'
@@ -858,7 +868,7 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
         elif rules_mode == "baseline":
             values['words_ok'] = values['word_errors'] == 0
         else:
-            values['words_ok'] = values['word_errors'] <= config.challenge_max_word_errors
+            values['words_ok'] = values['word_errors'] <= plus_max_word_errors(disabled)
         if not enrollment:
             embedding = unit(embedding)
             values['speaker_score'] = float(embedding @ centroid)
@@ -890,11 +900,18 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
             if enrollment:
                 print(f"[ENROLL VOICE] c2_pad_hypoc_n={len(scores)} "
                       f"median={values['pad_hypoc_median']} threshold={threshold}", flush=True)
-            if plus_rules and len(scores) >= 3 and values['pad_hypoc_median'] < threshold:
+            if (
+                rule_enabled(RULE_T009, disabled)
+                and len(scores) >= 3
+                and values['pad_hypoc_median'] < threshold
+            ):
                 return finish('pad_spoof')
-        elif plus_rules and any(
-            f.pad_spoof is not None and math.isfinite(f.pad_spoof) and f.pad_spoof >= FROZEN_PAD_SPOOF_MIN
-            for f in capture.faces
+        elif (
+            rule_enabled(RULE_T009, disabled)
+            and any(
+                f.pad_spoof is not None and math.isfinite(f.pad_spoof) and f.pad_spoof >= FROZEN_PAD_SPOOF_MIN
+                for f in capture.faces
+            )
         ):
             return finish('pad_spoof')  # deferred PAD veto: evidence above is already in values
         if not values['words_ok']:

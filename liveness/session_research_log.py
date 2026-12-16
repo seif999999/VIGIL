@@ -341,6 +341,9 @@ def build_session_attempt_record(
             val = getattr(attempt, key, None)
             if val not in (None, "", []):
                 rec[key] = val
+        ablation = getattr(attempt, "rule_ablation", None)
+        if ablation is not None and hasattr(ablation, "all_columns"):
+            rec.update(ablation.all_columns())
     rec.update(pad_backend=getattr(attempt, "pad_backend", "fasnet"),
                pad_hypoc_median=getattr(attempt, "pad_median", None) if getattr(attempt, "pad_backend", "fasnet") == "hypoc" else None,
                pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None))

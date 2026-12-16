@@ -137,6 +137,15 @@ from research_post_c1_recenter import (
     PostC1RecenterTracker,
     RecenterStatus,
 )
+from research_thesis_rules import (
+    RuleAblationLog,
+    b2_final_verdict_after_post_c1_pad,
+    evaluate_c1_rule_ablation,
+    evaluate_c2_rule_ablation,
+    needs_b2_post_c1_pad_collection,
+    parse_disable_rules,
+    plus_enforce_recenter_before_post_c1_pad,
+)
 from research_e2e_pad import (
     FROZEN_PAD_MIN_VALID,
     HypOCWorker, HypOCPadWindowBuffer, select_pad_backend, hypoc_real_min,
@@ -264,6 +273,10 @@ def _store_c1_dual_verdict(attempt: AttemptState, dual_verdict: Any) -> None:
         getattr(dual_verdict, "plus_first_fail_reason", "") or ""
     )
     attempt.plus_first_fail_ms = getattr(dual_verdict, "plus_first_fail_ms", None)
+    attempt.c1_b2_ok_pre_pad = attempt.verdict_b2 == VERDICT_ACCEPT
+    _abl = getattr(dual_verdict, "rule_ablation_c1", None)
+    if _abl is not None:
+        attempt.rule_ablation.c1 = _abl
     line = format_dual_verdict_console(dual_verdict)
     attempt.log(line)
     e2e_print(line)
@@ -363,6 +376,19 @@ def _init_attempt_session(attempt: AttemptState, *, perf_t: float | None = None)
 def _mark_session_final_decision(attempt: AttemptState) -> None:
     """Defer session JSONL until reset/shutdown; stamp decision latency from session start."""
     attempt.defer_session_jsonl = True
+    if getattr(attempt, "b2_pad_track", False):
+        _buf = getattr(attempt, "b2_pad_buf", None)
+        _finalize_b2_post_c1_pad(attempt, _buf.decide_current() if _buf is not None else None)
+    if getattr(attempt, "defer_plus_c1_deny", False):
+        # S2+ already failed during C1 (T164/T165); the run only continued to collect
+        # B2 evidence. The live (S2+) decision stays DENY.
+        attempt.last_decision = E2EDecision.DENY
+        attempt.last_reason = f"challenge1_failed:{attempt.plus_first_fail_reason}"
+        attempt.phase = E2EPhase.DENY
+    if getattr(attempt, "post_challenge1", False):
+        attempt.rule_ablation.c1.rule_T166_fail = (
+            "True" if attempt.last_reason == "pose_recenter_timeout" else "False"
+        )
     if getattr(attempt, "rules_shadow", False) and not (
         getattr(attempt, "verdict_b2", "") or getattr(attempt, "verdict_b3", "")
     ):
@@ -375,7 +401,8 @@ def _mark_session_final_decision(attempt: AttemptState) -> None:
         attempt.verdict_plus = _shared
         attempt.verdict_plus_reason = str(attempt.last_reason or "")
         observer_call(attempt.recorder, "event", "rule_set_final_verdicts", shared=True,
-                      verdict_b=_shared, verdict_plus=_shared, reason=attempt.last_reason)
+                      verdict_b=_shared, verdict_plus=_shared, reason=attempt.last_reason,
+                      **getattr(attempt, "rule_ablation", RuleAblationLog()).all_columns())
     elif getattr(attempt, "rules_shadow", False):
         if getattr(attempt, "verdict_b2", ""):
             # S2 shadow: verdict_plus = the live S2+ final decision
@@ -391,7 +418,8 @@ def _mark_session_final_decision(attempt: AttemptState) -> None:
                 attempt.verdict_b2_reason = f"pre_c1_{attempt.pre_c1_hard_deny_reason}"
             observer_call(attempt.recorder, "event", "rule_set_final_verdicts",
                           verdict_b2=attempt.verdict_b2, verdict_b2_reason=attempt.verdict_b2_reason,
-                          verdict_plus=attempt.verdict_plus, verdict_plus_reason=attempt.verdict_plus_reason)
+                          verdict_plus=attempt.verdict_plus, verdict_plus_reason=attempt.verdict_plus_reason,
+                          **attempt.rule_ablation.all_columns())
             e2e_print(f"[SHADOW] final verdict_b2={attempt.verdict_b2} ({attempt.verdict_b2_reason}) "
                       f"verdict_plus={attempt.verdict_plus} ({attempt.verdict_plus_reason})")
         elif getattr(attempt, "verdict_b3", "") and attempt.auth_mode in ("random_voice", "voice_only"):
@@ -408,6 +436,7 @@ def _mark_session_final_decision(attempt: AttemptState) -> None:
                 verdict_b3_reason=attempt.verdict_b3_reason,
                 verdict_plus=attempt.verdict_plus,
                 verdict_plus_reason=attempt.verdict_plus_reason,
+                **attempt.rule_ablation.all_columns(),
             )
             e2e_print(
                 f"[SHADOW] final verdict_b3={attempt.verdict_b3} ({attempt.verdict_b3_reason}) "
@@ -582,6 +611,14 @@ class AttemptState:
     verdict_plus_reason: str = ""
     plus_first_fail_reason: str = ""
     plus_first_fail_ms: float | None = None
+    disabled_rules: frozenset[str] = frozenset()
+    c1_b2_ok_pre_pad: bool = False
+    b2_pad_track: bool = False
+    b2_pad_buf: Any = None
+    defer_plus_c1_deny: bool = False
+    rule_ablation: RuleAblationLog = field(default_factory=RuleAblationLog)
+    post_c1_pad_median_b2: float | None = None
+    post_c1_pad_median_plus: float | None = None
     session_id: str = ""
     session_start_utc: str = ""
     session_start_perf: float = 0.0
@@ -1289,6 +1326,35 @@ def _note_facenet_continuity(
     attempt._prev_facenet_frame_seq = int(frame_seq)
 
 
+def _finalize_b2_post_c1_pad(attempt: AttemptState, win: Any) -> None:
+    """T167 (Firc) for B2: C1 B2 ok AND a passive PAD window REAL.
+
+    The B2 window runs in PARALLEL with the S2+ path: it starts right after the turn
+    (no T166 recenter gate) and scores the same frames (recenter + post-C1 PAD), so the
+    S2+ flow and its timing stay unchanged.
+    """
+    state = getattr(win, "state", "INVALID") if win is not None else "INVALID"
+    median_real = getattr(win, "median_real", None) if win is not None else None
+    attempt.post_c1_pad_median_b2 = median_real
+    attempt.rule_ablation.post_c1_pad_median_b2 = (
+        "" if median_real is None else f"{median_real:.4f}"
+    )
+    vb, vr = b2_final_verdict_after_post_c1_pad(
+        c1_b2_ok=attempt.c1_b2_ok_pre_pad,
+        c1_b2_reason=attempt.verdict_b2_reason or "challenge1_b2_ok",
+        pad_state=state,
+        pad_median=median_real,
+    )
+    attempt.verdict_b2 = vb
+    attempt.verdict_b2_reason = vr
+    attempt.b2_pad_track = False
+    attempt.rule_ablation.c1.rule_T167_fail = "False" if str(state).upper() == "REAL" else "True"
+    attempt.log(
+        f"B2 T167 post-C1 PAD (parallel, no recenter) state={state} median={median_real} "
+        f"n_valid={getattr(win, 'n_valid', 0) if win is not None else 0} -> verdict_b2={vb} ({vr})"
+    )
+
+
 def _identity_thresholds_for(attempt: AttemptState) -> IdentityThresholds:
     t = attempt.identity_thresholds
     if t is not None:
@@ -1537,6 +1603,35 @@ def _apply_pad_route(
         E2EDecision.DENY,
         E2EDecision.CHALLENGE2_UNAVAILABLE,
     ):
+        if attempt.post_challenge1 and attempt.auth_mode == "random":
+            if attempt.rules_shadow:
+                attempt.post_c1_pad_median_plus = median_real
+                attempt.rule_ablation.post_c1_pad_median_plus = (
+                    "" if median_real is None else f"{median_real:.4f}"
+                )
+            elif attempt.rules_set == "baseline" and not attempt.rules_shadow:
+                vb, vr = b2_final_verdict_after_post_c1_pad(
+                    c1_b2_ok=attempt.c1_b2_ok_pre_pad,
+                    c1_b2_reason=attempt.verdict_b2_reason or "challenge1_b2_ok",
+                    pad_state=decision_state,
+                    pad_median=median_real,
+                )
+                attempt.verdict_b2 = vb
+                attempt.verdict_b2_reason = vr
+                attempt.post_c1_pad_median_b2 = median_real
+                attempt.rule_ablation.post_c1_pad_median_b2 = (
+                    "" if median_real is None else f"{median_real:.4f}"
+                )
+                if vb == VERDICT_DENY:
+                    attempt.phase = E2EPhase.DENY
+                    attempt.last_decision = E2EDecision.DENY
+                    attempt.last_reason = vr
+        if attempt.defer_plus_c1_deny:
+            attempt.verdict_plus = VERDICT_DENY
+            attempt.verdict_plus_reason = (
+                attempt.verdict_plus_reason
+                or f"challenge1_failed:{attempt.plus_first_fail_reason}"
+            )
         _mark_session_final_decision(attempt)
         attempt.distances_in_window.clear()
         attempt.facenet_eval_diags.clear()
@@ -1610,6 +1705,26 @@ def _finish_c2_attempt(
         attempt.c2_fields["c2_mic"] = attempt.c2_mic
     if dual_verdict is not None:
         _store_c2_dual_verdict(attempt, dual_verdict)
+        if getattr(attempt, "rules_shadow", False):
+            from research_rule_sets import C2EvidenceSnapshot
+
+            snap = C2EvidenceSnapshot(
+                word_errors=getattr(result, "word_errors", None),
+                pad_spoof_veto=result.fail_reason == "pad_spoof",
+                plus_first_fail_reason=attempt.plus_first_fail_reason,
+                speech_ms=int(getattr(result, "speech_ms", 0) or 0),
+                ended_by_silence=bool(getattr(result, "ended_by_silence", True)),
+                has_audio=True,
+                audio_ok=result.fail_reason != "audio_error",
+                speaker_ok=bool(getattr(result, "speaker_ok", False)),
+                lipsync_ok=bool(getattr(result, "lipsync_ok", False)),
+                face_frames=int(getattr(result, "pad_hypoc_n", 0) or 0) or 6,
+            )
+            attempt.rule_ablation.c2 = evaluate_c2_rule_ablation(
+                snap,
+                disabled=attempt.disabled_rules,
+                pad_spoof_during_speech=result.fail_reason == "pad_spoof",
+            )
     passed = result.passed
     fail_reason = result.fail_reason
     if (
@@ -1978,6 +2093,8 @@ def run_session(
 
     pad_buf = (HypOCPadWindowBuffer(real_min=hypoc_threshold) if pad_backend == "hypoc"
                else FrozenPadWindowBuffer())
+    b2_pad_buf = (HypOCPadWindowBuffer(real_min=hypoc_threshold) if pad_backend == "hypoc"
+                  else FrozenPadWindowBuffer())
     attempt = AttemptState(identity_agg_policy=identity_agg)
     attempt.identity_backend = identity_backend
     attempt.identity_thresholds = identity_thresholds
@@ -2019,6 +2136,12 @@ def run_session(
     attempt.auth_mode = run_mode
     attempt.rules_set = rules_set
     attempt.rules_shadow = rules_shadow
+    try:
+        attempt.disabled_rules = parse_disable_rules(getattr(args, "disable_rules", None))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not plus_enforce_recenter_before_post_c1_pad(attempt.disabled_rules):
+        recenter_enabled = False  # T166 off: S2+ collects post-C1 PAD right after the turn
     if getattr(args, "record_dir", None) is not None:
         try:
             research_continuity = replace(
@@ -2506,6 +2629,7 @@ def run_session(
                         c2_rule_set = C2RuleSetRunConfig(
                             rules=attempt.rules_set,
                             shadow=attempt.rules_shadow,
+                            disabled_rules=attempt.disabled_rules,
                         )
                     attempt.c2_mic = session_c2_mic_label
                     result, _ = voice_runtime.run_utterance(
@@ -2571,6 +2695,7 @@ def run_session(
                         c1_rule_set = C1RuleSetRunConfig(
                             rules=attempt.rules_set,
                             shadow=attempt.rules_shadow,
+                            disabled_rules=attempt.disabled_rules,
                             same_face_enabled=True,
                             expected_identity=attempt.expected_identity,
                             enrollment_index=pipeline.enrollment_index,
@@ -2669,47 +2794,42 @@ def run_session(
                     attempt.last_reason = "challenge1_cancelled"
                     _mark_session_final_decision(attempt)
                     continue
+                b2_collect_pad = needs_b2_post_c1_pad_collection(
+                    auth_mode=attempt.auth_mode,
+                    rules_shadow=attempt.rules_shadow,
+                    rules_set=attempt.rules_set,
+                    c1_b2_accept=attempt.c1_b2_ok_pre_pad,
+                )
                 if (
-                    attempt.auth_mode == "random"
-                    and attempt.rules_set == "baseline"
-                    and not attempt.rules_shadow
+                    (attempt.rules_shadow or attempt.rules_set != "baseline")
+                    and gesture_ok
+                    and attempt.plus_first_fail_reason
                 ):
-                    dv = getattr(c1, "dual_verdict", None)
-                    b2_ok = attempt.verdict_b2 == VERDICT_ACCEPT or (
-                        dv is not None and getattr(dv, "verdict_b2", "") == VERDICT_ACCEPT
-                    )
-                    if attempt.pre_c1_hard_deny_reason:
-                        attempt.phase = E2EPhase.DENY
-                        attempt.last_decision = E2EDecision.DENY
-                        attempt.last_reason = f"pre_c1_{attempt.pre_c1_hard_deny_reason}"
-                    elif b2_ok:
-                        attempt.phase = E2EPhase.ACCEPT
-                        attempt.last_decision = E2EDecision.ACCEPT
-                        attempt.last_reason = (
-                            attempt.verdict_b2_reason
-                            or "challenge1_b2_ok"
-                        )
+                    if attempt.rules_shadow and b2_collect_pad:
+                        attempt.defer_plus_c1_deny = True
                     else:
                         attempt.phase = E2EPhase.DENY
                         attempt.last_decision = E2EDecision.DENY
                         attempt.last_reason = (
-                            attempt.verdict_b2_reason
-                            or f"challenge1_failed:{fail}"
+                            f"challenge1_failed:{attempt.plus_first_fail_reason}"
                         )
-                    _mark_session_final_decision(attempt)
-                    continue
-                if (
-                    (attempt.rules_shadow or attempt.rules_set != "baseline")
-                    and gesture_ok and attempt.plus_first_fail_reason
-                ):
-                    # 12-11 review: shadow let the turn continue for B2; S2+ still denies
-                    # on its own rule (e.g. wrong direction) that fired first.
-                    # 12-14: also plain S2+ runs (face-scale rule is judged at turn end).
+                        _mark_session_final_decision(attempt)
+                        continue
+                if not gesture_ok:
                     attempt.phase = E2EPhase.DENY
                     attempt.last_decision = E2EDecision.DENY
-                    attempt.last_reason = f"challenge1_failed:{attempt.plus_first_fail_reason}"
+                    attempt.last_reason = route_after_challenge1(
+                        succeeded_gesture=False, fail_reason=fail
+                    ).reason
                     _mark_session_final_decision(attempt)
                     continue
+                if attempt.rules_shadow and b2_collect_pad:
+                    attempt.b2_pad_track = True
+                    b2_pad_buf.reset()
+                    attempt.b2_pad_buf = b2_pad_buf
+                    attempt.log(
+                        "B2 T167: parallel post-C1 passive PAD window started (no T166 recenter)"
+                    )
                 route = route_after_challenge1(
                     succeeded_gesture=gesture_ok,
                     fail_reason=fail,
@@ -2717,6 +2837,21 @@ def run_session(
                 attempt.last_decision = route.decision
                 attempt.last_reason = route.reason
                 attempt.phase = route.phase
+                baseline_b2_live = (
+                    attempt.auth_mode == "random"
+                    and attempt.rules_set == "baseline"
+                    and not attempt.rules_shadow
+                )
+                if baseline_b2_live and b2_collect_pad:
+                    attempt.post_challenge1 = True
+                    attempt.phase = E2EPhase.COLLECTING_POST_C1_PAD
+                    attempt.window_index = attempt.windows_completed + 1
+                    attempt.invalid_retries = 0
+                    attempt.distances_in_window.clear()
+                    attempt.facenet_eval_diags.clear()
+                    pad_buf.reset()
+                    attempt.log("B2 T167: post-C1 passive PAD without T166 recenter")
+                    continue
                 if route.phase == E2EPhase.RECENTERING_POST_C1:
                     attempt.post_challenge1 = True
                     attempt.invalid_retries = 0
@@ -2844,6 +2979,22 @@ def run_session(
                             yaw_now = float(pose.yaw) if pose is not None else None
                             # Live FasNet for HUD only — not entered into PAD buffer.
                             record_pose = pose
+                            if (
+                                attempt.b2_pad_track
+                                and attempt.phase == E2EPhase.RECENTERING_POST_C1
+                                and pad_backend == "hypoc"
+                                and hypoc_worker is not None
+                            ):
+                                # T167 B2 (parallel, no recenter gate): score recenter frames too.
+                                _b2_row = {"face_decision": face_decision}
+                                hypoc_worker.submit(
+                                    frame,
+                                    (f0.x1, f0.y1, f0.x2 - f0.x1, f0.y2 - f0.y1),
+                                    now, _b2_row, b2_pad_buf.scope,
+                                )
+                                _b2_win = b2_pad_buf.add(perf_t=now, eval_row=_b2_row)
+                                if _b2_win is not None:
+                                    _finalize_b2_post_c1_pad(attempt, _b2_win)
                             if pad_backend == "fasnet":
                                 with profiler.stage("fasnet"):
                                     fas = fasnet.analyze_full_frame(frame, f0.bbox)
@@ -3322,6 +3473,7 @@ def run_session(
                         attempt.last_evidence_freshness = "no_face"
 
                     if collecting and not small_face_frame:
+                        active_pad_buf = pad_buf
                         with profiler.stage("pad_decision"):
                             row = eval_from_observation(
                                 face_decision=face_decision,
@@ -3342,12 +3494,12 @@ def run_session(
                                 callback = (lambda result, binding=source_binding:
                                             observer_call(attempt.recorder, "hypoc_score", result, binding))
                                 hypoc_worker.submit(frame, (f0.x1, f0.y1, f0.x2-f0.x1, f0.y2-f0.y1),
-                                                     now, row, pad_buf.scope, callback)
-                            running = pad_buf.decide_current()
+                                                     now, row, active_pad_buf.scope, callback)
+                            running = active_pad_buf.decide_current()
                             row['pad_hypoc_median'] = running.median_real if pad_backend == "hypoc" else None
-                            n_before = pad_buf.n_frames()
+                            n_before = active_pad_buf.n_frames()
                             if attempt.recorder is not None:
-                                record_t0 = pad_buf.window_t0_perf if pad_buf.window_t0_perf is not None else now
+                                record_t0 = active_pad_buf.window_t0_perf if active_pad_buf.window_t0_perf is not None else now
                                 if record_t0 != attempt.recorder.current_window:
                                     record_prefix_diags = attempt.facenet_eval_diags[:-1] if record_diag is not None else attempt.facenet_eval_diags
                                     record_prefix_distances = attempt.distances_in_window[:-1] if record_diag is not None else attempt.distances_in_window
@@ -3366,7 +3518,12 @@ def run_session(
                                     identity_usable=record_diag is not None,
                                     unsupported_pose_count=attempt.unsupported_pose_count,
                                     other_invalid_count=attempt.other_invalid_count)
-                            win = pad_buf.add(perf_t=now, eval_row=row)
+                            win = active_pad_buf.add(perf_t=now, eval_row=row)
+                            if attempt.b2_pad_track and attempt.post_challenge1:
+                                # T167 B2 parallel window shares this frame's Hyp-OC row.
+                                _b2_win = b2_pad_buf.add(perf_t=now, eval_row=row)
+                                if _b2_win is not None:
+                                    _finalize_b2_post_c1_pad(attempt, _b2_win)
                             if win is not None:
                                 _apply_pad_route(
                                     attempt,
@@ -3376,11 +3533,11 @@ def run_session(
                                     win.n_valid,
                                     n_frames=win.n_frames,
                                 )
-                            elif n_before == 0 and pad_buf.n_frames() == 1:
+                            elif n_before == 0 and active_pad_buf.n_frames() == 1:
                                 # Timer reset: first observation of a new window.
                                 attempt.log(
                                     f"PAD window #{attempt.window_index} started "
-                                    f"(post_c1={attempt.post_challenge1})"
+                                    f"(post_c1={attempt.post_challenge1} b2_track={attempt.b2_pad_track})"
                                 )
 
                     elif attempt.recorder is not None:
@@ -3563,6 +3720,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--shadow",
         action="store_true",
         help="With --mode random: run S2+ live path for recording while logging B2 and S2+ verdicts",
+    )
+    p.add_argument(
+        "--disable-rules",
+        default="",
+        metavar="T164,T165,...",
+        help="Comma-separated S2+/S3+ rule IDs to turn off (live); disabled adjustments revert to B2/B3 values",
     )
     p.add_argument(
         "--enrollment-only",
