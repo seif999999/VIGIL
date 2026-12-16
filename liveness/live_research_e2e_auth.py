@@ -379,6 +379,18 @@ def _mark_session_final_decision(attempt: AttemptState) -> None:
     if getattr(attempt, "b2_pad_track", False):
         _buf = getattr(attempt, "b2_pad_buf", None)
         _finalize_b2_post_c1_pad(attempt, _buf.decide_current() if _buf is not None else None)
+    if (
+        getattr(attempt, "firc_post_turn_state", "")
+        and attempt.firc_post_turn_state != "REAL"
+        and getattr(attempt, "auth_mode", "") == "random"
+        and (getattr(attempt, "rules_shadow", False) or getattr(attempt, "rules_set", "") != "baseline")
+        and _val_decision(attempt.last_decision) == VERDICT_ACCEPT
+    ):
+        # 12-16 Seif: S2+ = baseline + more. The baseline's post-turn PAD window (Firc
+        # concept, T167) is also required by S2+, so S2+ never accepts what B2 rejects on it.
+        attempt.last_decision = E2EDecision.DENY
+        attempt.last_reason = f"post_turn_pad_firc_{attempt.firc_post_turn_state.lower()}"
+        attempt.phase = E2EPhase.DENY
     if getattr(attempt, "defer_plus_c1_deny", False):
         # S2+ already failed during C1 (T164/T165); the run only continued to collect
         # B2 evidence. The live (S2+) decision stays DENY.
@@ -615,6 +627,7 @@ class AttemptState:
     c1_b2_ok_pre_pad: bool = False
     b2_pad_track: bool = False
     b2_pad_buf: Any = None
+    firc_post_turn_state: str = ""
     defer_plus_c1_deny: bool = False
     rule_ablation: RuleAblationLog = field(default_factory=RuleAblationLog)
     post_c1_pad_median_b2: float | None = None
@@ -1347,6 +1360,7 @@ def _finalize_b2_post_c1_pad(attempt: AttemptState, win: Any) -> None:
     )
     attempt.verdict_b2 = vb
     attempt.verdict_b2_reason = vr
+    attempt.firc_post_turn_state = str(state).upper()
     attempt.b2_pad_track = False
     attempt.rule_ablation.c1.rule_T167_fail = "False" if str(state).upper() == "REAL" else "True"
     attempt.log(
@@ -2823,7 +2837,12 @@ def run_session(
                     ).reason
                     _mark_session_final_decision(attempt)
                     continue
-                if attempt.rules_shadow and b2_collect_pad:
+                if (
+                    attempt.auth_mode == "random"
+                    and gesture_ok
+                    and (attempt.rules_shadow or attempt.rules_set != "baseline")
+                ):
+                    # Post-turn PAD window (Firc, T167) for B2 AND for S2+ (S2+ = baseline + more).
                     attempt.b2_pad_track = True
                     b2_pad_buf.reset()
                     attempt.b2_pad_buf = b2_pad_buf
