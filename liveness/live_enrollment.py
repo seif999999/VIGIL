@@ -308,6 +308,7 @@ class LiveEnrollmentCapture:
     timeout_s: float = LIVE_ENROLL_TIMEOUT_S
     min_embed_norm: float = LIVE_ENROLL_MIN_EMBED_NORM
     embeddings: list[list[float]] = field(default_factory=list)
+    arcface_embeddings: list[list[float]] = field(default_factory=list)
     yaws: list[float] = field(default_factory=list)
     last_accept_at: float = 0.0
     last_status: str = "hold still — collecting"
@@ -316,6 +317,9 @@ class LiveEnrollmentCapture:
     t0: float = field(default_factory=time.perf_counter)
     phase: str = "frontal"  # "frontal" | "left" | "right"
     turned: dict[str, list[list[float]]] = field(
+        default_factory=lambda: {"left": [], "right": []}
+    )
+    turned_arcface: dict[str, list[list[float]]] = field(
         default_factory=lambda: {"left": [], "right": []}
     )
     turned_yaws: dict[str, list[float]] = field(
@@ -345,6 +349,7 @@ class LiveEnrollmentCapture:
         det: Any,
         fas: FasNetResult,
         onnx_fwd: Any,
+        arcface: Any = None,
         now: float | None = None,
     ) -> bool:
         """Return True if one embedding was accepted."""
@@ -410,6 +415,15 @@ class LiveEnrollmentCapture:
             self.last_reject = f"scrfd_align:{err or 'failed'}"
             self.reject_stats.note(self.last_reject)
             return False
+        arc_list: list[float] | None = None
+        if arcface is not None:
+            arc_list, _ams, arc_err = arcface.embed(
+                frame_bgr, lm, **embed_kwargs
+            )
+            if arc_list is None or arc_err:
+                self.last_reject = f"arcface:{arc_err or 'failed'}"
+                self.reject_stats.note(self.last_reject)
+                return False
         emb_norm = float(np.linalg.norm(np.asarray(emb, dtype=np.float64)))
         if emb_norm < self.min_embed_norm:
             self.last_reject = f"low_norm:{emb_norm:.3f}<{self.min_embed_norm}"
@@ -434,10 +448,14 @@ class LiveEnrollmentCapture:
         if self.phase == "frontal":
             self.yaws.append(float(pose.yaw))
             self.embeddings.append(list(emb))
+            if arc_list is not None:
+                self.arcface_embeddings.append(list(arc_list))
             self.last_status = f"accepted {self.count}/{self.target_count}"
         else:
             self.turned_yaws[self.phase].append(float(pose.yaw))
             self.turned[self.phase].append(list(emb))
+            if arc_list is not None:
+                self.turned_arcface[self.phase].append(list(arc_list))
             self.last_status = (
                 f"accepted {self.phase} {len(self.turned[self.phase])}/"
                 f"{LIVE_ENROLL_TURN_COUNT_PER_SIDE}"
@@ -480,6 +498,8 @@ def save_live_identity_embeddings(
     *,
     path: Path,
     turned_embeddings: dict[str, list[list[float]]] | None = None,
+    arcface_embeddings: list[list[float]] | None = None,
+    turned_arcface_embeddings: dict[str, list[list[float]]] | None = None,
     voice_data: dict[str, Any] | None = None,
     pad_metadata: dict[str, Any] | None = None,
 ) -> None:
@@ -516,6 +536,21 @@ def save_live_identity_embeddings(
         rec["turned_embeddings"] = {
             "left": copy.deepcopy(list(turned_embeddings["left"])),
             "right": copy.deepcopy(list(turned_embeddings["right"])),
+        }
+    if arcface_embeddings is not None:
+        if len(arcface_embeddings) != len(embeddings):
+            raise ValueError("arcface_embeddings count must match FaceNet embeddings")
+        from arcface_identity import EMBEDDING_DIM as ARC_DIM, MODEL_NAME as ARC_MODEL
+
+        for row in arcface_embeddings:
+            if len(row) != ARC_DIM:
+                raise ValueError(f"bad arcface dim {len(row)}")
+        rec["arcface_embeddings"] = copy.deepcopy(list(arcface_embeddings))
+        db["arcface_model"] = ARC_MODEL
+    if turned_arcface_embeddings is not None:
+        rec["turned_arcface_embeddings"] = {
+            "left": copy.deepcopy(list(turned_arcface_embeddings["left"])),
+            "right": copy.deepcopy(list(turned_arcface_embeddings["right"])),
         }
     identities[identity] = ensure_identity_record(rec)
     save_enrollments(db, path)
@@ -902,14 +937,21 @@ def _session_worker_copy(session: LiveEnrollmentCapture) -> LiveEnrollmentCaptur
             "left": list(session.turned_yaws["left"]),
             "right": list(session.turned_yaws["right"]),
         },
+        arcface_embeddings=list(session.arcface_embeddings),
+        turned_arcface={
+            "left": list(session.turned_arcface["left"]),
+            "right": list(session.turned_arcface["right"]),
+        },
         reject_stats=EnrollRejectStats(counts=Counter(session.reject_stats.counts)),
     )
 
 
 def _apply_session_from_worker(dst: LiveEnrollmentCapture, src: LiveEnrollmentCapture) -> None:
     dst.embeddings = src.embeddings
+    dst.arcface_embeddings = src.arcface_embeddings
     dst.yaws = src.yaws
     dst.turned = src.turned
+    dst.turned_arcface = src.turned_arcface
     dst.turned_yaws = src.turned_yaws
     dst.last_accept_at = src.last_accept_at
     dst.last_status = src.last_status
@@ -924,6 +966,7 @@ def _enroll_eval_on_worker(
     detector: Any,
     fasnet: Any,
     onnx_fwd: Any,
+    arcface: Any,
     profiler: Any | None,
     now: float,
     hypoc_worker: Any | None = None,
@@ -970,6 +1013,7 @@ def _enroll_eval_on_worker(
                 det=det,
                 fas=fas,
                 onnx_fwd=onnx_fwd,
+                arcface=arcface,
                 now=now,
             )
     else:
@@ -978,6 +1022,7 @@ def _enroll_eval_on_worker(
             det=det,
             fas=fas,
             onnx_fwd=onnx_fwd,
+            arcface=arcface,
             now=now,
         )
     if (accepted and session.phase == "frontal" and session.pad_backend == "hypoc"
@@ -1025,6 +1070,7 @@ def run_live_enroll_loop(
     voice_enroll: Callable[[LiveEnrollmentCapture], tuple[dict[str, Any] | None, str]] | None = None,
     pad_backend: str = "fasnet",
     hypoc_worker: Any | None = None,
+    arcface: Any | None = None,
 ) -> tuple[bool, str]:
     """
     Voice-guided blocking capture loop. Samples continuously until 15 valid
@@ -1033,6 +1079,11 @@ def run_live_enroll_loop(
     ``turn_phases=False`` (passive mode): save right after the frontal phase;
     no left/right prompts, no CENTER phrase, no ``turned_embeddings`` key.
     """
+    if arcface is None:
+        from arcface_identity import ArcFaceIdentity
+
+        arcface = ArcFaceIdentity()
+        arcface.warm_up()
     if on_hold_telemetry is not None:
         on_hold_telemetry()
     first_phrase = ENROLL_PHRASE_START
@@ -1366,6 +1417,7 @@ def run_live_enroll_loop(
                         detector=detector,
                         fasnet=fasnet,
                         onnx_fwd=facenet._onnx_fwd,
+                        arcface=arcface,
                         profiler=profiler,
                         now=eval_now,
                         hypoc_worker=hypoc_worker,
@@ -1424,6 +1476,8 @@ def run_live_enroll_loop(
             session.embeddings,
             path=live_path,
             turned_embeddings=session.turned if turn_phases else None,
+            arcface_embeddings=list(session.arcface_embeddings),
+            turned_arcface_embeddings=session.turned_arcface if turn_phases else None,
             voice_data=voice_data,
             **({"pad_metadata": pad_metadata} if pad_metadata is not None else {}),
         )
