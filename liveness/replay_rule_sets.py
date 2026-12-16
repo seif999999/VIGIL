@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import time
 import uuid
@@ -821,6 +823,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pad-backend", choices=("hypoc", "fasnet"), default="hypoc",
                         help="Force PAD backend for every replay (default hypoc = current S1)")
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel runner processes (default 1). Frames are wall-clock paced: keep CPU unsaturated.",
+    )
+    parser.add_argument(
         "--disable-rules",
         default="",
         help="Forwarded to live_research_e2e_auth.py (--disable-rules T164,...)",
@@ -875,6 +883,17 @@ def main(argv: list[str] | None = None) -> int:
 
     results = list(existing)
     ran = 0
+    results_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=args.workers) if args.workers > 1 else None
+    futures = []
+
+    def _record_row(row: dict, key: tuple) -> None:
+        with results_lock:
+            results.append(row)
+            write_results(results_path, results)
+            write_summary(out / "summary.csv", summary_rows(results))
+            done.add(key)
+
     for attempt in attempts:
         scenario, attack_type, participant = corrected_labels(
             attempt.meta, attempt.attempt_id, corrections
@@ -989,52 +1008,63 @@ def main(argv: list[str] | None = None) -> int:
             env.setdefault("VIGIL_FILE_FILL_GAP_S", "0.25")
             # 12-11: VIGIL_FILE_HOLD_END_S NOT set by default: a frozen last frame fakes
             # S2+ recenter wins on recordings that never contained a recenter phase.
-            started = time.perf_counter()
-            exit_code = 0
-            error = ";".join(voice_errors)
-            try:
-                with (log_dir / "runner_output.txt").open("w", encoding="utf-8") as fh:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=Path(__file__).resolve().parent,
-                        stdout=fh,
-                        stderr=subprocess.STDOUT,
-                        timeout=args.timeout_s,
-                        check=False,
-                        env=env,
-                    )
-                exit_code = proc.returncode
-            except subprocess.TimeoutExpired:
-                exit_code = -1
-                error = ";".join([*voice_errors, "runner_timeout"])
-            run_seconds = time.perf_counter() - started
-            row = result_from_run(
-                attempt=attempt,
-                repeat_idx=repeat_idx,
-                scenario=scenario,
-                attack_type=attack_type,
-                participant=participant,
-                direction_original=direction_original,
-                frames_kept=kept,
-                frames_total=total,
-                log_dir=log_dir,
-                exit_code=exit_code,
-                run_seconds=run_seconds,
-                error=error,
-                c2_forced_sentence_id=forced_sentence,
-                lead_s=lead_s,
-                orig_asr_text=orig_asr,
-                live_c2_fail_reason=live_c2_fail,
-                live_final_decision=live_final,
-            )
-            results.append(row)
-            write_results(results_path, results)
-            write_summary(out / "summary.csv", summary_rows(results))
-            done.add(key)
+            def _job(cmd=cmd, env=env, log_dir=log_dir, attempt=attempt, repeat_idx=repeat_idx,
+                     scenario=scenario, attack_type=attack_type, participant=participant,
+                     direction_original=direction_original, kept=kept, total=total,
+                     voice_errors=voice_errors, forced_sentence=forced_sentence, lead_s=lead_s,
+                     orig_asr=orig_asr, live_c2_fail=live_c2_fail, live_final=live_final, key=key):
+                started = time.perf_counter()
+                exit_code = 0
+                error = ";".join(voice_errors)
+                try:
+                    with (log_dir / "runner_output.txt").open("w", encoding="utf-8") as fh:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=Path(__file__).resolve().parent,
+                            stdout=fh,
+                            stderr=subprocess.STDOUT,
+                            timeout=args.timeout_s,
+                            check=False,
+                            env=env,
+                        )
+                    exit_code = proc.returncode
+                except subprocess.TimeoutExpired:
+                    exit_code = -1
+                    error = ";".join([*voice_errors, "runner_timeout"])
+                run_seconds = time.perf_counter() - started
+                row = result_from_run(
+                    attempt=attempt,
+                    repeat_idx=repeat_idx,
+                    scenario=scenario,
+                    attack_type=attack_type,
+                    participant=participant,
+                    direction_original=direction_original,
+                    frames_kept=kept,
+                    frames_total=total,
+                    log_dir=log_dir,
+                    exit_code=exit_code,
+                    run_seconds=run_seconds,
+                    error=error,
+                    c2_forced_sentence_id=forced_sentence,
+                    lead_s=lead_s,
+                    orig_asr_text=orig_asr,
+                    live_c2_fail_reason=live_c2_fail,
+                    live_final_decision=live_final,
+                )
+                _record_row(row, key)
+
+            if pool is not None:
+                futures.append(pool.submit(_job))
+            else:
+                _job()
             ran += 1
         if args.limit and ran >= args.limit:
             break
 
+    if pool is not None:
+        for fut in futures:
+            fut.result()
+        pool.shutdown(wait=True)
     write_summary(out / "summary.csv", summary_rows(results))
     print(f"[REPLAY] wrote {results_path} ({len(results)} rows)", flush=True)
     return 0
