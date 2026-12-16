@@ -51,7 +51,9 @@ class AttemptRecorder:
         self.base_meta = dict(
             pad_backend=getattr(attempt, "pad_backend", "fasnet"),
             pad_hypoc_threshold=getattr(attempt, "pad_hypoc_threshold", None),
-            identity_backend=str(getattr(attempt, "identity_backend", "arcface")),
+            identity_backend=str(
+                getattr(attempt, "identity_backend", None) or "arcface"
+            ),
             labels=asdict(labels),
             thresholds=thresholds,
             camera_source=str(camera_source),

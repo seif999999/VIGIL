@@ -555,7 +555,7 @@ class AttemptState:
     # self-consistency reference for C1 continuity diagnostics.
     c1_reference_embeddings: list[list[float]] = field(default_factory=list)
     identity_agg_policy: str = IDENTITY_AGG_MIN
-    identity_backend: str = "arcface"
+    identity_backend: str = ""
     identity_thresholds: IdentityThresholds | None = None
     auth_mode: str = "challenge"
     c1_always: bool = False
@@ -1293,9 +1293,10 @@ def _identity_thresholds_for(attempt: AttemptState) -> IdentityThresholds:
     t = attempt.identity_thresholds
     if t is not None:
         return t
-    return IdentityThresholds.for_backend(
-        normalize_identity_backend(getattr(attempt, "identity_backend", None))
-    )
+    raw = str(getattr(attempt, "identity_backend", "") or "").strip()
+    if not raw:
+        return IdentityThresholds.for_backend("facenet")
+    return IdentityThresholds.for_backend(normalize_identity_backend(raw))
 
 
 def _apply_pad_route(
