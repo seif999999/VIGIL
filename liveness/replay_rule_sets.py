@@ -137,22 +137,36 @@ def validate_correction_keys(
             )
 
 
+# 'friend' meant Ramy only on 12-09; on 12-14 'friend' = unenrolled friends (ArcFace .82+ to ramy).
+FRIEND_IS_RAMY_DAYS = frozenset({"20261209"})
+
+
+def _meta_day(meta: dict) -> str:
+    attempt_id = str(meta.get("attempt_id") or "")
+    if len(attempt_id) >= 10 and attempt_id[4] == "-":
+        return attempt_id[:10].replace("-", "")
+    return ""
+
+
+def _map_friend(part: str, day: str) -> str:
+    return "ramy" if part == "friend" and day in FRIEND_IS_RAMY_DAYS else part
+
+
 def corrected_labels(
     meta: dict,
     attempt_id: str,
     corrections: dict[str, tuple[str, str, str, str]],
+    day: str | None = None,
 ) -> tuple[str, str, str]:
     labels = dict(meta.get("labels") or {})
+    day = day if day else _meta_day(meta)
     key = resolve_correction_key(attempt_id, corrections)
     if key is not None:
         _hhmmss, scen, atk, part = corrections[key]
         if not part:
-            part = str(labels.get("participant") or "")
-            part = "ramy" if part == "friend" else part
+            part = _map_friend(str(labels.get("participant") or ""), day)
         return scen, atk, part
-    part = str(labels.get("participant") or "")
-    if part == "friend":
-        part = "ramy"
+    part = _map_friend(str(labels.get("participant") or ""), day)
     return (
         str(labels.get("scenario_label") or ""),
         str(labels.get("attack_type") or "none"),

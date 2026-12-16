@@ -41,6 +41,15 @@ class LabelCorrectionTests(unittest.TestCase):
             scen, atk, part = corrected_labels(meta, "47f8a7bf19274deeaad169ccd239cc90", corr)
             self.assertEqual((scen, atk, part), ("SCREEN", "head_turn_replay", "seif"))
             meta["labels"]["participant"] = "friend"
+            scen, atk, part = corrected_labels(meta, "missing", corr, day="20261209")
+            self.assertEqual(part, "ramy")
+            # 12-14 'friend' = unenrolled friends, not Ramy (day-scoped mapping).
+            scen, atk, part = corrected_labels(meta, "missing", corr, day="20261214")
+            self.assertEqual(part, "friend")
+            meta["attempt_id"] = "2026-12-14T12:16:15.506411+00:00"
+            scen, atk, part = corrected_labels(meta, "missing", corr)
+            self.assertEqual(part, "friend")
+            meta["attempt_id"] = "2026-12-09T10:00:00+00:00"
             scen, atk, part = corrected_labels(meta, "missing", corr)
             self.assertEqual(part, "ramy")
 

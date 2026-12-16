@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             meta = json.loads((record_dir / "meta.json").read_text(encoding="utf-8"))
             attempt_id = str(meta.get("session_id") or record_dir.name)
             day = infer_day(record_dir, meta)
-            scen, atk, part = corrected_labels(meta, attempt_id, corrections)
+            scen, atk, part = corrected_labels(meta, attempt_id, corrections, day=day)
             meta_by_attempt[attempt_id] = {
                 "scenario_label": scen,
                 "attack_type": atk,
