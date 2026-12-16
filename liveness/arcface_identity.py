@@ -4,7 +4,7 @@ SCRFD 5-point landmarks → similarity warp to the standard 112×112 ArcFace
 template → ONNX → L2-normalised 512-d embedding. Gallery match by cosine
 distance = 1 − cosine similarity.
 
-Thresholds below are PROVISIONAL_UNCALIBRATED (owner operating points).
+Thresholds below were CALIBRATED 12-16 on robot data (dev 12-09, test 12-13/12-14).
 """
 
 from __future__ import annotations
@@ -39,10 +39,14 @@ DEFAULT_ONNX_PATH = (
     / "w600k_r50.onnx"
 )
 
-# PROVISIONAL_UNCALIBRATED — single source for ArcFace identity thresholds.
-THRESHOLD_STATUS = "PROVISIONAL_UNCALIBRATED"
-ARC_MATCH_MAX = 0.30  # d < this → confident MATCH (FaceNet analogue 7.0)
-ARC_UNKNOWN_MIN = 0.50  # d >= this → UNKNOWN (FaceNet analogue 9.0)
+# Single source for ArcFace identity thresholds. Calibrated 12-16 on genuine vs
+# impostor distances only (cosine distance to the nearest gallery identity):
+#   dev 12-09 Seif genuine per-attempt median n=57: p95 .151, max .349
+#   test 12-13/14 Seif genuine n=109: max .226; impostors n=57 attempts: min .753,
+#   worst single impostor frame .714; genuine challenge frames: max .480 (2 > .40).
+THRESHOLD_STATUS = "CALIBRATED_20261216_ROBOT_DEV1209_TEST1213_1214"
+ARC_MATCH_MAX = 0.40  # d < this → confident MATCH (FaceNet analogue 7.0)
+ARC_UNKNOWN_MIN = 0.60  # d >= this → UNKNOWN (FaceNet analogue 9.0)
 ARC_SAME_FACE_MAX = 0.50  # per-frame same-face rule during C1/C2
 ARC_MATCH_THRESHOLD = ARC_UNKNOWN_MIN
 

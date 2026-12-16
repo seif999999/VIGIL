@@ -3218,8 +3218,8 @@ def run_session(
                                         l2=l2_f,
                                         recognized=bool(match.recognized),
                                         cand=match.best_identity_candidate,
-                                        gallery_index=hit.gallery_index,
-                                        gallery_norm=hit.gallery_norm,
+                                        gallery_index=(hit.gallery_index if hit is not None else None),
+                                        gallery_norm=(hit.gallery_norm if hit is not None else None),
                                         opencv_extract_confidence=ocv_conf,
                                         opencv_has_eyes=ocv_eyes,
                                         opencv_facial_area=ev.opencv_facial_area,
@@ -3233,8 +3233,8 @@ def run_session(
                                         "recognized": bool(match.recognized),
                                         "cand": match.best_identity_candidate,
                                         "embed_norm": emb_norm,
-                                        "gallery_index": hit.gallery_index,
-                                        "gallery_norm": hit.gallery_norm,
+                                        "gallery_index": (hit.gallery_index if hit is not None else None),
+                                        "gallery_norm": (hit.gallery_norm if hit is not None else None),
                                         "yaw": rich.yaw,
                                         "pitch": rich.pitch,
                                         "crop_sha256_12": crop_hash,
@@ -3260,8 +3260,8 @@ def run_session(
                                             f"rec={match.recognized} "
                                             f"cand={match.best_identity_candidate} "
                                             f"emb_norm={emb_norm:.3f} "
-                                            f"gal_idx={hit.gallery_index} "
-                                            f"gal_norm={hit.gallery_norm} "
+                                            f"gal_idx={hit.gallery_index if hit is not None else None} "
+                                            f"gal_norm={hit.gallery_norm if hit is not None else None} "
                                             f"yaw={rich.yaw} pitch={rich.pitch} "
                                             f"fresh=fresh_valid"
                                         )

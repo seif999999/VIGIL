@@ -98,7 +98,8 @@ class IdentityBackendSwitchTests(unittest.TestCase):
             v.tolist(), db, backend="arcface", enrollment_index=idx
         )
         self.assertEqual(m.identity, "alice")
-        self.assertLess(m.best_distance or 1.0, ARC_MATCH_THRESHOLD)
+        self.assertIsNotNone(m.best_distance)
+        self.assertLess(m.best_distance, ARC_MATCH_THRESHOLD)
 
 
 class GalleryRoundTripTests(unittest.TestCase):
