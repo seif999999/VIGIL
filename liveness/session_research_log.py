@@ -29,6 +29,7 @@ ATTACK_TYPES: tuple[str, ...] = (
     "unenrolled",
     "other",
     "photo_live_reader",
+    "screen_live_reader",
     "replay_voice",
     "head_turn_replay",
     "deepfake_screen",

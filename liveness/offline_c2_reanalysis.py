@@ -54,7 +54,7 @@ TIMELINE_TOLERANCE_S = 0.035
 EDGE_LAG_MARGIN_MS = 10
 VERDICT_UNKNOWN = "UNKNOWN"
 
-C2_CONFIG_CHOICES = ("default", "live-day")
+C2_CONFIG_CHOICES = ("default", "live-day", "lag600", "lag1000", "ctr-480")
 
 
 def resolve_c2_config(name: str | None) -> C2Config:
@@ -68,6 +68,12 @@ def resolve_c2_config(name: str | None) -> C2Config:
             speaker_cosine_min=0.65,
             challenge_max_word_errors=0,
         )
+    if key.startswith("ctr"):
+        # Diagnostic: shift the +-300 ms lip-sync search window, e.g. ctr-480.
+        return replace(CONFIG, lip_lag_center_ms=int(key[3:]))
+    if key.startswith("lag"):
+        # Diagnostic: widen the lip-sync lag search, e.g. lag1000 = +-1000 ms.
+        return replace(CONFIG, max_lip_lag_ms=int(key[3:]))
     raise ValueError(f"unknown --config {name!r}; choose from {C2_CONFIG_CHOICES}")
 
 
@@ -475,6 +481,10 @@ class OfflineC2Engine:
             enable_fasnet=self.pad_backend == "fasnet",
         )
         self._pipeline.warm_up()
+        from arcface_identity import ArcFaceIdentity
+
+        self._arcface = ArcFaceIdentity()
+        self._arcface.warm_up()
         from c2_voice import VoiceEngine, ASSETS
 
         engine = VoiceEngine(ASSETS)
@@ -485,7 +495,9 @@ class OfflineC2Engine:
             self._hypoc = HypOCWorker()
             self._hypoc.warm()
         self._gallery = load_live_enrollments(self.enrollments_path)
-        self._index = build_enrollment_index(self._gallery)
+        from identity_switch import build_identity_enrollment_index
+
+        self._index = build_identity_enrollment_index(self._gallery, "arcface")
 
     def analyze_record(
         self,
@@ -577,6 +589,8 @@ class OfflineC2Engine:
             hypoc_worker=self._hypoc,
             hypoc_rows=hypoc_rows,
             hypoc_scope=hypoc_scope,
+            identity_backend="arcface",
+            arcface=self._arcface,
         )
         verifier.hypoc_sampling = True
         verifier.hypoc_threshold = hypoc_real_min() if self.pad_backend == "hypoc" else None

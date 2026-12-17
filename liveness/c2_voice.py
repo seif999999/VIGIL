@@ -46,6 +46,7 @@ class C2Config:
     max_record_s: float = 8.0
     end_silence_s: float = 0.8
     max_lip_lag_ms: int = 300
+    lip_lag_center_ms: int = 0  # search window centre (robot A/V offset); 0 = original
     max_frame_gap_s: float = 1.0  # 12-09: 0.5 aborted robot S3 during robot TTS (Wi-Fi camera stalls)
     min_face_frames: int = 5
     analysis_timeout_s: float = 30.0
@@ -884,7 +885,8 @@ def analyze_response(capture: VoiceCapture, *, sentence: Sentence, expected_user
         t = time.perf_counter()
         lips = lip_score(face_times - capture.audio_t[0], [f.mouth if f.mouth is not None else np.nan for f in capture.faces],
                          capture.audio_t - capture.audio_t[0], capture.audio, max_gap=config.max_frame_gap_s,
-                         max_lag_ms=config.max_lip_lag_ms)
+                         max_lag_ms=config.max_lip_lag_ms,
+                         lag_center_ms=config.lip_lag_center_ms)
         timings['lip_sync'] = (time.perf_counter() - t) * 1000
         values['lipsync_score'], values['lipsync_lag_ms'] = lips['score'], lips['lag_ms']
         values['lipsync_ok'] = lips['score'] is not None and lips['score'] >= config.lip_correlation_min

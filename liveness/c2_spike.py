@@ -91,7 +91,7 @@ def speech_mask(audio):
     return mask, (time.perf_counter() - start) * 1000
 
 
-def lip_score(mouth_t, mouth, audio_t, audio, max_gap=0.15, max_lag_ms=300):
+def lip_score(mouth_t, mouth, audio_t, audio, max_gap=0.15, max_lag_ms=300, lag_center_ms=0):
     """RMS correlation, searching +-300 ms. Positive lag samples audio later.
 
     No interpolation across missing-face/large camera gaps. At least 1.5 seconds
@@ -115,7 +115,8 @@ def lip_score(mouth_t, mouth, audio_t, audio, max_gap=0.15, max_lag_ms=300):
     rt = at[starts + size // 2]
     best = None
     lag_limit = max_lag_ms / 1000.0
-    for lag in np.arange(-lag_limit, lag_limit + .001, 0.01):
+    center = lag_center_ms / 1000.0
+    for lag in np.arange(center - lag_limit, center + lag_limit + .001, 0.01):
         keep = good & (mt + lag >= rt[0]) & (mt + lag <= rt[-1])
         if keep.sum() < 15 or np.ptp(mt[keep]) < 1.5:
             continue
